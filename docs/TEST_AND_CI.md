@@ -65,7 +65,25 @@
 | `setup-java v4 is deprecated` | 同上 | 同上 |
 | 首次运行 `No files were found with … reports/tests/testDebugUnitTest` | 那是失败运行里单测根本没跑，自然没有报告 | 修复后已正常上传 |
 
-## 三、覆盖边界（明确没覆盖什么）
+## 三、干净环境独立复现（排除本地缓存干扰）
+
+目标：证明"别人 clone 下来能跑"，而不是只有开发机绿。
+
+| 步骤 | 操作 | 结果 |
+| --- | --- | --- |
+| 1 | `git clone https://github.com/xiaoyao12740/do-archive-toolkit.git D:\_do_test\clean_v6` | HEAD = `fa9ad6d`，与远端 `origin/main` 一致，`git status` 干净 |
+| 2 | `python tools/run_tests.py`（含完整性） | **5/5 套件通过**；`SHA256SUMS` 151 条全部通过，清单外新增 0 |
+| 3 | `python web-wasm/build.py --check` | 自检通过（7zz.wasm 1,651,931 B、7zz.umd.js 83,122 B、_fflate.js 32,665 B，SHA-256 前缀一致） |
+| 4 | `gradle :app:testDebugUnitTest :app:assembleDebug` | `BUILD SUCCESSFUL in 4m 17s`；测试报告 `tests=7 failures=0 errors=0 skipped=0`；产出 `app-debug.apk` 18,487,449 B |
+| 5 | `pyinstaller --onefile --console --name doArchive do_extract.py` | 产出 `doArchive.exe` 8,336,010 B |
+| 6 | 用该 exe 解一个真实 zip | 输出「成功解压: 1 / 其他失败: 0」，`a.txt` 19 B 落盘，内容正确 |
+
+说明：
+- 复现目录是纯 ASCII 路径，所以 Android 单测能直接跑（本地仓库路径含中文时不能，见 C5）。
+- 第 3 步首次用 `node build.py` 跑错了（`build.py` 是 Python 脚本不是 JS），改 `python` 后通过 —— 记下来免得后人踩。
+- Windows 端 `x` 子命令**没有 `-o/--to`**，解压到包同级目录；文档曾写错，已在 `docs/DEVELOPER_GUIDE.md` 修正。
+
+## 四、覆盖边界（明确没覆盖什么）
 
 | 未覆盖 | 原因 |
 | --- | --- |

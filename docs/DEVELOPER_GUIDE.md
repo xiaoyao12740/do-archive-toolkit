@@ -27,9 +27,14 @@ python tools/run_tests.py            # Windows(Python) + Web(JS) + 完整性，�
 ```bash
 cd windows
 python do_extract.py                 # 交互模式
-python do_extract.py x 包.zip -o 输出目录
-python do_extract.py inspect 包.zip  # 包检测（只读）
+python do_extract.py x 包.zip        # 解压（默认解到包同级目录，层级扁平化）
+python do_extract.py x 包.zip --dry-run    # 只预估，不写盘
+python do_extract.py x 包.zip --delete     # 成功后删原包
+python do_extract.py inspect 包.zip        # 包检测（只读）
+python do_extract.py tree 目录             # 嵌套树
 ```
+
+> `x` 子命令没有 `-o`：解压位置固定为压缩包同级目录（这是产品设计，避免多一层嵌套）。
 
 打包单文件 exe：
 

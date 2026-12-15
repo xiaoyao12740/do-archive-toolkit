@@ -37,7 +37,9 @@
 | Web | 6 用例 PASS | 静态文件，无构建 | 第五轮浏览器验收 |
 | WASM | 5 用例 PASS | `build.py --check` 通过 | 第五轮浏览器验收 |
 
-CI 实际运行：`CI` run 49575146316 四作业全绿；`Verify Interop` run 49575146311 全绿。详见 `docs/TEST_AND_CI.md`。
+CI 实际运行：`CI` run 49575146316（commit `70e9183`）与 run 49576368097（commit `fa9ad6d`）四作业全绿；`Verify Interop` 同 commit 全绿。详见 `docs/TEST_AND_CI.md`。
+
+**干净环境复现（已做，不是计划）**：从 GitHub clone 到 `D:\_do_test\clean_v6`（HEAD `fa9ad6d`，与远端 main 一致）→ `tools/run_tests.py` 5/5 通过 → WASM vendor 自检通过 → `gradle :app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL（7 tests / 0 failures，APK 18,487,449 B）→ PyInstaller 出 `doArchive.exe` 8,336,010 B → 用该 exe 实解一个 zip 成功。细节见 `docs/TEST_AND_CI.md` 第三节。
 
 ## 五、合规
 
