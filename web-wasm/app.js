@@ -22,6 +22,7 @@
     fakeNotice: $("fakeNotice"),
     pwd: $("pwd"),
     eye: $("eye"),
+    addpwd: $("addpwd"),
     pwdHint: $("pwdHint"),
     go: $("go"),
     reset: $("reset"),
@@ -32,7 +33,7 @@
   };
 
   var state = { name: "", bytes: null, files: null, volumes: [], busy: false };
-  var MAX_BYTES = 400 * 1024 * 1024;
+  var MAX_BYTES = 600 * 1024 * 1024; // 与 worker 的 LIMIT_PACK 保持一致
   var worker = new Worker("./worker.js");
 
   function human(n) {
@@ -75,15 +76,27 @@
   function refreshPwdHint() {
     var n = readPasswords().length;
     if (!n) {
-      el.pwdHint.textContent = "";
+      el.pwdHint.innerHTML =
+        "多个密码请 <b>回车换行</b>（<span class='kbd'>Enter</span>），一行一个；也可点「＋ 加一个」。会从第 1 个开始试，命中就停。";
     } else if (n === 1) {
-      el.pwdHint.textContent = "1 个密码";
+      el.pwdHint.innerHTML = "已识别 <b>1 个</b>密码。要再加一个？按 <span class='kbd'>Enter</span> 换行接着写，或点「＋ 加一个」。";
     } else {
-      el.pwdHint.textContent = n + " 个密码，按输入顺序逐个试，命中就停";
+      el.pwdHint.innerHTML =
+        "已识别 <b>" + n + " 个</b>密码（第 1 个 → 第 " + n + " 个依次试，命中就停）。";
     }
   }
 
   el.pwd.addEventListener("input", refreshPwdHint);
+
+  // 明确教会"一行一个"：点一下就在末尾加一行，光标跟过去
+  el.addpwd.addEventListener("click", function () {
+    var v = el.pwd.value;
+    if (v && !/\n$/.test(v)) v += "\n";
+    el.pwd.value = v;
+    el.pwd.focus();
+    el.pwd.selectionStart = el.pwd.selectionEnd = v.length;
+    refreshPwdHint();
+  });
 
   var pwdVisible = false;
   el.eye.addEventListener("click", function () {
@@ -173,11 +186,22 @@
 
   /* ---------- 选文件 ---------- */
 
+  /*
+   * 体积判定的唯一入口：选文件、点解压、以及自动化自测都调这一个函数，
+   * 避免出现"文案写 600 MB、代码里拦 1 MB"这类两套标准。
+   */
+  function checkPackBytes(n) {
+    return { ok: n <= MAX_BYTES, bytes: n, limit: MAX_BYTES, text: human(n) };
+  }
+
   function pickFiles(list) {
     var arr = Array.prototype.slice.call(list || []);
     if (!arr.length) return;
     var g = pickGroup(arr);
     var main = g.main;
+
+    var groupBytes = 0;
+    for (var gi = 0; gi < g.vols.length; gi++) groupBytes += g.vols[gi].size || 0;
 
     state.name = main.name;
     state.volumes = g.vols;
@@ -186,23 +210,41 @@
     el.log.textContent = "";
     setBar(0);
 
+    function addMeta(label, value) {
+      var span = document.createElement("span");
+      span.innerHTML = label + " <b></b>";
+      span.querySelector("b").textContent = value;
+      el.meta.appendChild(span);
+    }
+    el.meta.innerHTML = "";
+    el.fakeNotice.innerHTML = "";
+    el.info.classList.remove("hidden");
+
+    // 先按体积决定"读不读"：超线的包连读都不读，避免白等一遍
+    if (!checkPackBytes(groupBytes).ok) {
+      addMeta("文件名", main.name);
+      addMeta("合计大小", human(groupBytes) + (g.vols.length > 1 ? "（" + g.vols.length + " 卷）" : ""));
+      el.fakeNotice.appendChild(
+        msg(
+          "err",
+          "超过网页版上限 " + human(MAX_BYTES) + "。这个量级在浏览器里解会吃满内存、页面可能直接崩，" +
+            "请换 Windows / 安卓客户端（流式写盘，几个 GB 都行）。包本身没被读取，随时可以删。"
+        )
+      );
+      el.go.disabled = true;
+      el.go.textContent = "请用客户端";
+      return;
+    }
+
     main.arrayBuffer().then(function (buf) {
       state.bytes = new Uint8Array(buf);
       var d = Probe.describe(main.name, state.bytes);
 
-      el.meta.innerHTML = "";
-      function addMeta(label, value) {
-        var span = document.createElement("span");
-        span.innerHTML = label + " <b></b>";
-        span.querySelector("b").textContent = value;
-        el.meta.appendChild(span);
-      }
       addMeta("文件名", main.name);
       addMeta("大小", human(state.bytes.length) + "（" + state.bytes.length + " 字节）");
       addMeta("真实格式", d.kind === "unknown" ? "没认出来" : d.kind);
-      if (g.vols.length > 1) addMeta("分卷", g.vols.length + " 卷一起解");
+      if (g.vols.length > 1) addMeta("分卷", g.vols.length + " 卷一起解（合计 " + human(groupBytes) + "）");
 
-      el.fakeNotice.innerHTML = "";
       if (d.fake) {
         el.fakeNotice.appendChild(msg("warn", "❗ " + d.fake + "。本页照样能解，不用改名。"));
       }
@@ -216,13 +258,12 @@
       if (!d.canLocal && d.kind !== "unknown") {
         el.fakeNotice.appendChild(msg("err", "7-Zip 也不认这个格式，可能不是压缩包。"));
       }
-      if (state.bytes.length > 150 * 1024 * 1024) {
+      if (state.bytes.length > 200 * 1024 * 1024) {
         el.fakeNotice.appendChild(
-          msg("warn", "包体 " + human(state.bytes.length) + "，浏览器里解会吃内存，慢属正常；太大建议用客户端。")
+          msg("warn", "包体 " + human(state.bytes.length) + "，已接近网页版舒适区上限，解起来会慢、也吃内存。")
         );
       }
 
-      el.info.classList.remove("hidden");
       el.go.disabled = false;
       el.go.textContent = "开始解压";
     });
@@ -267,9 +308,12 @@
   el.go.addEventListener("click", function () {
     if (!state.name || state.busy) return;
 
-    var totalVolBytes = state.bytes ? state.bytes.length : 0;
-    if (totalVolBytes > MAX_BYTES) {
-      el.result.appendChild(msg("err", "包体超过 " + human(MAX_BYTES) + "，请用客户端处理"));
+    var totalVolBytes = 0;
+    for (var svi = 0; svi < state.volumes.length; svi++) totalVolBytes += state.volumes[svi].size || 0;
+    if (!checkPackBytes(totalVolBytes).ok) {
+      el.result.appendChild(
+        msg("err", "包体（含分卷合计）" + human(totalVolBytes) + "，超过网页版上限 " + human(MAX_BYTES) + "，请用客户端解。")
+      );
       return;
     }
 
@@ -328,7 +372,23 @@
       el.go.textContent = "重试";
       setBar(100);
       el.barFill.style.background = "var(--err)";
-      el.result.appendChild(msg("err", "✘ " + d.reason));
+      var box = msg("err", "✘ " + d.reason);
+      if (d.useClient) {
+        var a = document.createElement("a");
+        a.href = "https://github.com/xiaoyao12740/do-archive-toolkit/releases/latest";
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = " → 下载 Windows / 安卓客户端";
+        a.style.fontWeight = "600";
+        box.appendChild(a);
+      }
+      el.result.appendChild(box);
+      var typed = readPasswords();
+      if (typed.length === 1 && /[,，;；]/.test(typed[0])) {
+        el.result.appendChild(
+          msg("warn", "你填的这一行里有逗号/分号。本页按「一行一个密码」识别，请把它们拆成多行（按 Enter 换行），或点「＋ 加一个」。")
+        );
+      }
       return;
     }
 
@@ -435,4 +495,16 @@
   }
 
   worker.postMessage({ type: "ping" });
+  refreshPwdHint();
+
+  /*
+   * 给自动化自测用的只读探针（不改任何状态、不读文件）。
+   * 有了它，"600 MB 这条线到底卡在哪"可以直接在真浏览器里断言，而不是靠人眼看提示。
+   */
+  window.__doWeb = {
+    maxBytes: MAX_BYTES,
+    limitUnpack: 768 * 1024 * 1024,
+    checkPackBytes: checkPackBytes,
+    version: "v5.2.0"
+  };
 })();

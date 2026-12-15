@@ -15,6 +15,15 @@ importScripts("./vendor/7zz.umd.js");
 
 var wasmBin = null;
 
+/*
+ * 体积红线（浏览器里 7-Zip 是 32 位 WASM，堆最大 2 GB，
+ * 解压时"包 + 解出来的内容 + 回传拷贝"同时在内存里，所以不能按硬盘思维放开）。
+ * 超线不上传、不硬解，直接让用户去客户端 —— 那边是流式写盘，几个 GB 也没事。
+ */
+var LIMIT_PACK = 600 * 1024 * 1024;    // 单包（含分卷合计）上限
+var LIMIT_UNPACK = 768 * 1024 * 1024;  // 解压后总量上限
+var SOFT_UNPACK = 300 * 1024 * 1024;   // 超过这个先提醒一句"会慢"，仍允许继续
+
 function human(n) {
   if (n < 1024) return n + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
@@ -63,6 +72,72 @@ var FATAL = [
   "Unsupported Method"
 ];
 
+/* 把一卷或多卷写进虚拟文件系统，返回主卷路径（x 时只喂主卷，7z 自己找兄弟卷） */
+function mountVolumes(mod, volumes) {
+  try {
+    mod.FS.mkdir("/w");
+  } catch (e) {}
+  try {
+    mod.FS.mkdir("/w/in");
+  } catch (e) {}
+  try {
+    mod.FS.mkdir("/w/out");
+  } catch (e) {}
+  var mainPath = "";
+  for (var v = 0; v < volumes.length; v++) {
+    var safe = String(volumes[v].name || "vol.bin")
+      .replace(/[^\w.\-\u4e00-\u9fa5]/g, "_")
+      .slice(-90);
+    var p = "/w/in/" + safe;
+    mod.FS.writeFile(p, volumes[v].data);
+    if (v === 0) mainPath = p;
+  }
+  return mainPath;
+}
+
+/*
+ * 只读探测：用 7z 的列表模式算出"解压后总量 / 条目数"，不解任何东西。
+ * 用来在真正解压前就判断会不会把浏览器内存打爆 —— 这就是"最大能解多大"的依据。
+ * 加密包不给密码时列表会失败，所以按「空密码 → 密码池前几个」试，命中即返回。
+ */
+async function probeSize(volumes, pool) {
+  var bin = await getWasm();
+  var cands = [""];
+  var p = pool || [];
+  for (var i = 0; i < p.length && i < 5; i++) cands.push(p[i]);
+
+  for (var ci = 0; ci < cands.length; ci++) {
+    var out = [];
+    var mod = await self.SevenZip({
+      wasmBinary: bin,
+      print: function (s) {
+        out.push(String(s));
+      },
+      printErr: function () {},
+      noExitRuntime: true
+    });
+    var mainPath = mountVolumes(mod, volumes);
+    var args = ["l", mainPath, "-slt", "-bsp0"]; // 注意别加 -bso0：列表结果要走 stdout
+    if (cands[ci]) args.push("-p" + cands[ci]);
+    try {
+      mod.callMain(args);
+    } catch (e) {}
+
+    // -slt 每段一个条目，Size 行逐条给；没有汇总行，直接累加即可
+    var text = out.join("\n");
+    var re = /^Size = (\d+)$/gm;
+    var m;
+    var total = 0;
+    var count = 0;
+    while ((m = re.exec(text))) {
+      total += +m[1];
+      count++;
+    }
+    if (count > 0) return { total: total, count: count, password: cands[ci] };
+  }
+  return null;
+}
+
 /* 解一层（单密码）：输入一卷或多卷 → 输出条目（含内容）。 */
 async function extractLayerOnce(volumes, password) {
   var logs = [];
@@ -76,25 +151,7 @@ async function extractLayerOnce(volumes, password) {
     noExitRuntime: true
   });
 
-  try {
-    mod.FS.mkdir("/w");
-  } catch (e) {}
-  try {
-    mod.FS.mkdir("/w/in");
-  } catch (e) {}
-  try {
-    mod.FS.mkdir("/w/out");
-  } catch (e) {}
-
-  var mainPath = "";
-  for (var v = 0; v < volumes.length; v++) {
-    var safe = String(volumes[v].name || "vol.bin")
-      .replace(/[^\w.\-\u4e00-\u9fa5]/g, "_")
-      .slice(-90);
-    var p = "/w/in/" + safe;
-    mod.FS.writeFile(p, volumes[v].data);
-    if (v === 0) mainPath = p;
-  }
+  var mainPath = mountVolumes(mod, volumes);
 
   var args = ["x", mainPath, "-o/w/out", "-y", "-bso0", "-bsp0", "-bd"];
   if (password) args.push("-p" + password);
@@ -283,7 +340,7 @@ self.onmessage = async function (ev) {
     }
     if (d.type !== "extract") return;
 
-    var totalLimit = 400 * 1024 * 1024; // 解压后总量上限，防浏览器 OOM
+    var totalLimit = LIMIT_UNPACK;
     var pool = (d.passwords || []).filter(function (x) {
       return typeof x === "string";
     });
@@ -306,6 +363,50 @@ self.onmessage = async function (ev) {
     var raw = d.files && d.files.length ? d.files : [{ name: d.name, bytes: d.bytes }];
     for (var vi = 0; vi < raw.length; vi++) {
       volumes.push({ name: raw[vi].name, data: new Uint8Array(raw[vi].bytes) });
+    }
+
+    // ① 包体量红线：先拦最大的，省得解到一半爆内存
+    var packTotal = 0;
+    for (var pi = 0; pi < volumes.length; pi++) packTotal += volumes[pi].data.length;
+    if (packTotal > LIMIT_PACK) {
+      self.postMessage({
+        type: "fail",
+        useClient: true,
+        reason:
+          "这个包（含分卷合计）" + human(packTotal) + "，超过网页版上限 " + human(LIMIT_PACK) +
+          "。浏览器里 7-Zip 是 32 位 WASM，内存顶不住这么大的包，请用 Windows / 安卓客户端解（流式写盘，几个 GB 都行）。"
+      });
+      return;
+    }
+
+    // ② 只读探测解压后总量：这就是"网页版最多能解多大"的硬指标
+    var info = null;
+    try {
+      info = await probeSize(volumes, pool);
+    } catch (e) {
+      info = null;
+    }
+    if (info && info.count) {
+      log(
+        "包内 " + info.count + " 个条目，解压后约 " + human(info.total) +
+          (info.password ? "（用密码池里的密码读到目录）" : "")
+      );
+      if (info.total > LIMIT_UNPACK) {
+        self.postMessage({
+          type: "fail",
+          useClient: true,
+          reason:
+            "这个包解压后约 " + human(info.total) + "（" + info.count + " 个条目），超过网页版上限 " +
+            human(LIMIT_UNPACK) + "。继续硬解会把浏览器内存打满、页面直接崩，请用 Windows / 安卓客户端解。"
+        });
+        return;
+      }
+      if (info.total > SOFT_UNPACK) {
+        log("提示：解压后约 " + human(info.total) + "，偏大，网页版会慢一些、也吃内存，卡住的话换客户端更稳");
+      }
+      if (info.count > 20000) {
+        log("提示：条目数 " + info.count + " 很多，列表阶段会慢，请耐心等（不会卡死，进度在下面）");
+      }
     }
 
     // 分卷前置检查：只给了 part2/part3 这种续卷，7z 只会捞回残片，

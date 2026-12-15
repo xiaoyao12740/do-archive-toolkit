@@ -36,6 +36,12 @@
   input[type=password]{font:inherit;padding:8px 12px;border-radius:10px;border:1px solid var(--line);
     background:var(--card);color:var(--ink);min-width:220px}
   .pwdbox{position:relative;display:flex;align-items:flex-start;gap:6px}
+  .pwdbtns{display:flex;flex-direction:column;gap:6px}
+  .pwdlabel{font-size:13.5px;color:var(--muted);margin:12px 0 6px}
+  .pwdlabel .muted{opacity:.8}
+  .hint b{color:var(--ink)}
+  .hint .kbd{display:inline-block;padding:0 6px;border:1px solid var(--line);border-radius:5px;
+    font-size:12px;background:var(--card);color:var(--ink)}
   #pwd{font:inherit;padding:8px 12px;border-radius:10px;border:1px solid var(--line);
     background:var(--card);color:var(--ink);min-width:300px;max-width:420px;resize:vertical;line-height:1.5}
   #pwd.mask{-webkit-text-security:disc;text-security:disc;letter-spacing:1px}
@@ -63,6 +69,10 @@
   footer{text-align:center;color:var(--muted);font-size:12px;padding:0 20px 40px}
   a{color:var(--purple)}
   .hidden{display:none}
+  .cap{margin:16px 0 28px;padding:13px 16px;border-radius:12px;background:var(--card);
+    border:1px solid var(--line);font-size:13px;line-height:1.95;color:var(--muted)}
+  .cap b{color:var(--ink)}
+  .cap .muted{opacity:.85}
 </style>
 </head>
 <body>
@@ -79,13 +89,25 @@
     <input type="file" id="file" class="hidden" multiple>
   </label>
 
+  <div class="cap">
+    <div><b>网页版能解多大？</b>单包（含分卷合计）<b>≤ 600 MB</b>，且解压后总量 <b>≤ 768 MB</b>。</div>
+    <div>超过这个量级，浏览器里的 32 位 WASM 会吃满内存甚至崩页 —— 请用
+      <a href="https://github.com/xiaoyao12740/do-archive-toolkit/releases/latest" target="_blank" rel="noopener">Windows / 安卓客户端</a>，
+      那边是流式写盘，几个 GB 也不占内存。</div>
+    <div class="muted">选完文件会先读目录、把「解压后多大」算给你看；超限的包在这里就被拦下，不会白读一遍。</div>
+  </div>
+
   <div class="card hidden" id="info">
     <div class="meta" id="meta"></div>
     <div id="fakeNotice"></div>
+    <div class="pwdlabel">密码 <span class="muted">（没密码就留空，直接点「开始解压」）</span></div>
     <div class="row">
       <div class="pwdbox">
-        <textarea id="pwd" rows="2" class="mask" placeholder="密码（没有就留空）；多个密码一行一个，会按顺序挨个试"></textarea>
-        <button id="eye" type="button" class="eye" title="显示 / 隐藏密码">👁 显示</button>
+        <textarea id="pwd" rows="3" class="mask" aria-label="密码，多个密码每行一个" placeholder="一个密码就写一行&#10;多个密码：每行一个（回车换行）"></textarea>
+        <div class="pwdbtns">
+          <button id="eye" type="button" class="eye" title="显示 / 隐藏密码">👁 显示</button>
+          <button id="addpwd" type="button" class="eye" title="追加一行，光标自动跳到新行">＋ 加一个</button>
+        </div>
       </div>
       <button class="primary" id="go">开始解压</button>
       <button id="reset">换一个包</button>
