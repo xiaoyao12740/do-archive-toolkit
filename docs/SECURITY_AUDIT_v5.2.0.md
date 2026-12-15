@@ -253,3 +253,124 @@ daac73f docs(security): 补齐 v5.2.0 安全整改验收报告（逐项 PASS/FAI
 5. P2 剩余：Android CI、TAR 测试入 CI、LZ4 等 LICENSE/NOTICE、README Source-available 措辞、SHA256SUMS 自动生成。
 
 ---
+
+---
+
+# 第三轮：签名脚本修正 + AES ZIP 密码框（方案 A）
+
+- 提交：`24c2ede`（签名脚本与配置工具）、`f9d9784`（AES ZIP 密码询问）
+- 本轮未执行真实口令轮换，未创建 Release/Tag，未上传 APK，未改写 Git 历史。
+- 设备状态：测试机被其他项目占用，本轮**未做真机验证**，相关用例记为 BLOCKED，不作 PASS。
+
+## 一、签名轮换脚本修正（逐项对照复核意见）
+
+| 复核要求 | 处理 | 结果 |
+| --- | --- | --- |
+| 路径反斜杠被 Properties 当转义 | `storeFile` 改为 `D:/AndroidDev/xiaoyao12740-release.jks`，由 PropsTool 原样写入该行；写入前校验不含反斜杠与换行 | PASS |
+| 口令特殊字符变形 | 改为 `Properties.store(OutputStream)` 写入、`load(InputStream)` 回读，与 Gradle 侧 `f.withInputStream { props.load(it) }` 完全一致 | PASS（见下方实验） |
+| 实测写入、读取、逐项比对，且不输出口令 | `java PropsTool.java write/verify`，输出仅字段名 + 长度 | PASS |
+| 明确口令明文落地 | 脚本头部与运行结束提示均写明：`keystore.properties` 是本地明文文件，仅靠 `.gitignore` 隔离，未加密；并给出改用环境变量注入的替代方案 | PASS |
+| 轮换前检查工具与文件存在 | 检查 keytool、apksigner、java、PropsTool、密钥库、原 Release APK、配置目录 | PASS（静态） |
+| 备份与原库 SHA-256 一致 | `Get-FileHash` 双向比对，不一致即中止且不改库 | PASS（静态） |
+| 校验 alias 与 PrivateKeyEntry | `keytool -list -alias xiaoyao12740`，要求退出码 0 且输出含 `PrivateKeyEntry` | PASS（静态） |
+| 读不到轮换前指纹必须中止 | `apksigner verify --print-certs` 取 `SHA-256 digest`，空值直接 `Stop-Clean` | PASS（静态） |
+| 轮换后校验新口令与条目 | `-list` 全库 + `-list -alias`，任一失败给出恢复命令 | PASS（静态） |
+| 配置回读逐项比对 | PropsTool verify 四字段比对，不一致则提示"请勿构建，先人工核对" | PASS |
+| 未被 Git 跟踪 + .gitignore 生效 | `git ls-files --error-unmatch` + `git check-ignore -v` 双向确认 | PASS（实测：未跟踪；规则 `.gitignore:20` 命中） |
+| 异常时说明库状态与恢复方法 | 每个失败分支都打印"库已改/未改"与 `Copy-Item <备份> <原库>` 恢复命令 | PASS（静态） |
+| 保持 PKCS12 方案 | 只调用 `-storepasswd`，不调用 `-keypasswd`，不生成新密钥对 | PASS |
+| 实际执行轮换 | 需用户本人在终端输入口令 | **BLOCKED** |
+
+### Properties 转义实验（真实执行，可复现）
+
+1. 手写 `storeFile=D:\AndroidDev\xiaoyao12740-release.jks`，用 `Properties.load(InputStream)` 读：
+
+```
+FAIL storeFile len=36
+```
+
+期望长度 38，实际 36 —— 两个反斜杠被当作转义符吃掉，**复核指出的问题是真实的**。
+
+2. 用 PropsTool 写入同一路径（正斜杠）＋含特殊字符的口令 `P@ss\w0rd:测试=x y#!z`（含反斜杠、冒号、等号、空格、`#`、`!`、中文），再回读：
+
+```
+PASS storeFile len=38
+PASS storePassword len=19
+PASS keyAlias len=12
+PASS keyPassword len=19
+VERIFY ALL MATCH
+```
+
+生成文件中的实际行：
+
+```
+storeFile=D:/AndroidDev/xiaoyao12740-release.jks
+keyAlias=xiaoyao12740
+storePassword=<已按 Properties 规则转义>
+keyPassword=<已按 Properties 规则转义>
+```
+
+注意：第一版工具用 `Writer` 写出，中文口令回读长度会从 19 变成 23（UTF-8 字节被按 ISO-8859-1 读），本次已改为字节流，与 Gradle 读取路径完全一致。
+
+## 二、AES ZIP 密码框（方案 A）
+
+| 交互边界 | 实现 |
+| --- | --- |
+| 点「开始解压」先确认加密状态 | `startExtract()` 在拿到存储权限后、启动 Service 前判断：`one.isFile && 后缀 .zip && ArchiveProbe.isEncryptedZip(one)` |
+| 弹密码框、遮蔽输入 | `AlertDialog` + `EditText`，`TYPE_TEXT_VARIATION_PASSWORD`（与现有去密码弹窗同款） |
+| 复用 pwds 通道 | 校验通过后调用既有 `startExtract(p)`，走 `putExtra("pwd", p)`，未新建传递架构 |
+| 取消即取消解压 | 负按钮只写一行日志"已取消解压（未创建任何文件）"，不启动 Service |
+| 密码错误允许重输 | 先用 `verifyZipPassword`（zip4j 实读首个条目，AES 读完做 MAC 校验，上限 64 MiB）在后台线程校验；失败重弹并带 `密码不正确` 错误提示 |
+| 不写入解密本 | 密码只作为本次 intent extra，未调用 `PasswordDatabase` 任何写接口 |
+| 未加密 ZIP 不弹窗 | 检测为 false 直接走原流程 |
+| 其它格式不受影响 | 仅当后缀为 `.zip` 时才检测；7z/rar/tar 等完全不进入该分支 |
+| 不记录密码 | 新增代码无日志输出；`startExtract` 原有 `Log.d` 只打印路径与 testDel 标记 |
+| 目录批量不打断 | `one.isFile` 为假（选中的是目录）时不检测，仍按解密本逐个尝试 |
+
+已知边界：ZIP 内若只有目录条目、没有文件条目，`isEncryptedZip` 返回 false，不会弹框；此类包本身不含可解数据，属可接受范围。
+
+## 三、构建结果
+
+| 任务 | 结果 |
+| --- | --- |
+| `assembleDebug` | BUILD SUCCESSFUL |
+| `assembleRelease` | BUILD SUCCESSFUL |
+| 警告 | 仅 `ExtractService.kt:688` 使用 `Notification.Builder(Context)` 的既有弃用提示，非本轮引入 |
+
+## 四、AES ZIP 真机用例状态
+
+测试设备被其他项目占用，本轮未连接真机，以下 5 项全部 **BLOCKED**，不标 PASS：
+
+| 用例 | 状态 |
+| --- | --- |
+| 正常 AES ZIP：弹框 → 输入正确密码 → 解压成功 | BLOCKED |
+| 错误密码：提示失败并允许重新输入 | BLOCKED |
+| 取消输入：不执行解压、无残留文件 | BLOCKED |
+| 普通未加密 ZIP：不弹框、原流程正常 | BLOCKED |
+| 解压产物文件名/目录结构/内容正确 | BLOCKED |
+
+设备可用后的复现步骤：
+1. 安装 `app-release.apk`，进入主界面 → 选择压缩包 → 选 `sec_test/enc.zip`（AES-256，密码 `1`）
+2. 点「开始解压」→ 应弹「此压缩包已加密」→ 输错密码 → 应提示"密码不正确"并重新弹窗
+3. 输入正确密码 → 应解出 `enc/note.txt`，内容 `secret content`
+4. 点「取消」→ 检查 `/sdcard/Download/sec_test` 下未新增目录与文件
+5. 改选 `normal.zip` → 应直接解压、不弹框
+
+## 五、签名指纹与覆盖安装
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 轮换前指纹基准 | PASS | 报告已记录 `380c20c6…94b56f77`；重建后的 APK 仍用旧口令签名，指纹未变 |
+| 轮换后指纹对比 | **BLOCKED** | 待用户亲自执行轮换 |
+| 旧版覆盖安装验证 | **BLOCKED** | 同上 |
+
+## 六、继续保持未完成状态（不标 PASS）
+
+1. junrar 恶意 RAR 样本与真机验证：NOT TESTED。
+2. Android 备份规则的系统级验证（`bmgr` / 迁移）：NOT TESTED。
+3. Android 12+ D2D 设备迁移行为：NOT TESTED（R11s 为 Android 11，其结果不能替代）。
+4. TAR / RAR 安全测试纳入 CI：待办。
+5. AES ZIP 真机五用例：BLOCKED（设备占用）。
+6. Android CI、LZ4 等 LICENSE/NOTICE、README Source-available 措辞、SHA256SUMS 自动生成：待办。
+
+---
