@@ -47,6 +47,20 @@ gradle -p .\android\source assembleDebug
 
 > 如果仓库放在中文路径下，`android\source\gradle.properties` 已开 `android.overridePathCheck=true`，否则 Gradle 会直接拒绝构建。
 
+### 网页版（WASM）
+
+```bash
+cd web-wasm
+node make_samples.js     # 现场生成测试样本（用仓库自带的 7zz.wasm，不用装 7-Zip）
+node test_wasm.js        # 引擎：11 项
+node test_probe.js       # 体积探测：5 项
+```
+
+- `vendor/` 已入库，改 `index.html` / `app.js` / `worker.js` 不需要 `npm i`；只有换 7-Zip 版本时才 `npm i 7z-wasm@1.2.0 && python build.py`。
+- 样本默认在 `./samples`，也可 `DO_SAMPLES=<目录>` 指向自己的；**缺样本只 SKIP、退出码仍 0**，所以新 clone 直接跑不会一片红。
+- rar 分卷用例需要自备样本（7-Zip 只读不写 rar），用 `DO_RAR_SAMPLES=<目录>` 指定后才会跑。
+- 改了引擎行为要 `node test_wasm.js` 与 `node test_probe.js` 都绿，并贴上输出。
+
 ## 四、提交前必须做到的几件事
 
 1. **双端同改**：涉及解压/压缩核心逻辑的改动，Windows 与 Android 两端要一起改；只在单端改的要在 PR 描述里写明原因。

@@ -47,7 +47,10 @@ vendor/7zz.wasm   7-Zip 24.09（1.65 MB）
 vendor/_fflate.js 仅用于"打包下载全部"生成 zip
 _headers          Cloudflare Pages 自定义响应头（WASM MIME + 缓存）
 build.py          从 node_modules 同步 vendor 并自检
-test_wasm.js      Node 侧引擎自检（11 项）
+make_samples.js   用 vendor 里的 7zz 现场生成自测样本（不依赖系统 7-Zip）
+test_wasm.js      Node 侧引擎自检（11 项，缺样本只 SKIP）
+test_probe.js     Node 侧"解压后总量"探测自检（5 项，缺样本只 SKIP）
+samples/          make_samples.js 的产物，不进仓库（.gitignore）
 ```
 
 ## 本地跑 / 部署
@@ -65,13 +68,57 @@ python -m http.server 8765
 npx wrangler pages deploy . --project-name=do-archive-web
 ```
 
-`build.py` 自检：
+`build.py` 自检（`vendor/` 已随仓库提供，只有要换 7-Zip 版本时才需要重跑）：
 
 ```bash
 npm i 7z-wasm@1.2.0
 python build.py --check
+```
+
+## 跑自测 / 样本从哪来
+
+引擎测试要几份真实压缩包。**不用找作者要**，仓库自带生成器（用 `vendor/7zz.wasm` 现场打包，不依赖系统装没装 7-Zip）：
+
+```bash
+node make_samples.js          # 生成到 ./samples
+node test_wasm.js             # 引擎：11 项
+node test_probe.js            # 体积探测：5 项
+```
+
+生成的样本：
+
+| 文件 | 用来验什么 |
+|---|---|
+| `multidir.zip` | one(8)/two(5)/three(3) 共 16 文件、3 个顶层目录，扁平化别把目录搞丢 |
+| `lvl2.7z` | `-pabc123 -mhe=on`，连文件名加密 → 不给密码解不开、给对了才解 |
+| `lvl1.zip` / `lvl3.zip` | 套娃两层，给浏览器手测用 |
+| `disguise.zip` | 真身 7z、后缀改成 `.zip` |
+| `photo.jpg` | 真身 zip、后缀改成 `.jpg` |
+| `extreme.7z` | 25000 个 1 字节条目（安卓端会拒，网页版必须能过） |
+| `note.txt` | 明文，验"不是压缩包"的提示 |
+
+**样本路径怎么配**（优先级从高到低）：
+
+```bash
+# 1) 命令行参数
+node test_wasm.js <vendor目录> <样本目录> <rar分卷目录>
+
+# 2) 环境变量
+DO_SAMPLES=/path/to/samples node test_wasm.js
+DO_RAR_SAMPLES=/path/to/rar分卷 node test_wasm.js
+
+# 3) 默认：./vendor 与 ./samples
 node test_wasm.js
 ```
+
+**SKIP 不等于失败**：缺哪个样本就跳过哪一项，退出码仍是 0 —— 新 clone 的仓库、别人的 PR 都不会一跑就红。
+只有断言真的不成立才是 `FAIL`（退出码 1）；`vendor/7zz.wasm` 缺失是 `2`（环境没准备好）。
+
+**rar 分卷样本得自备**：7-Zip 只读不写 rar，所以 `rar5 三卷一起解` / `只给 part2 的缺卷提示`
+这两项在没有 `DO_RAR_SAMPLES` 时会 SKIP。要跑它们，准备一组
+`rar5_plain.part1.rar` / `part2` / `part3`（完整包应为 4 个文件）指过去即可。
+
+CI 里就是这么跑的：`.github/workflows/verify-web.yml`（生成样本 → 引擎自检 → 探测自检）。
 
 ## 为什么不加 COOP / COEP
 

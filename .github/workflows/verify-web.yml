@@ -1,0 +1,49 @@
+name: Verify Web (WASM)
+
+# 网页版（web-wasm）的引擎自检：真跑 7zz.wasm，验 zip / 7z / 加密文件名 / 改名伪装 /
+# 25000 条目 / rar 分卷 / 缺卷残片。
+#
+# 样本由 make_samples.js 现场生成（用 vendor 里的 7zz 打包，不依赖系统 7-Zip），
+# 所以新 clone 的仓库、别人的 PR 也能直接跑绿。
+# rar 分卷样本没法用 7-Zip 造（它只读不写 rar），那两个用例会 SKIP —— SKIP 不算失败。
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "web-wasm/**"
+      - ".github/workflows/verify-web.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "web-wasm/**"
+      - ".github/workflows/verify-web.yml"
+  workflow_dispatch:
+
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check vendored engine（vendor 已入库，这里只校验完整性）
+        working-directory: web-wasm
+        run: python3 build.py --check
+
+      - name: Generate test samples
+        working-directory: web-wasm
+        run: node make_samples.js
+
+      - name: Engine self-check
+        working-directory: web-wasm
+        run: node test_wasm.js
+
+      - name: Volume probe self-check
+        working-directory: web-wasm
+        run: node test_probe.js

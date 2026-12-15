@@ -35,6 +35,13 @@
   线上 `do-archive-web.pages.dev` 复测通过。
 - **部署**：Cloudflare Pages，`web-wasm/_headers` 提供 `application/wasm` MIME。
   7zz 是单线程 WASM，用不到 `SharedArrayBuffer`，所以刻意不开 COOP/COEP（开了会拦跨域资源）。
+- **贡献者友好（自测不用找作者要样本）**：新增 `make_samples.js`，用仓库自带 `vendor/7zz.wasm` 现场打包出
+  8 份样本（16 文件多目录 / `-mhe=on` 加密 / 两层套娃 / 两种改名伪装 / 25000 条目 / 明文），
+  `node make_samples.js && node test_wasm.js && node test_probe.js` 三行就能跑完全套。
+  **缺样本只 SKIP、退出码仍 0**，只有断言真不成立才 FAIL，所以新 clone 与外部 PR 不会一跑就红；
+  rar 分卷样本（7-Zip 只读不写 rar）用 `DO_RAR_SAMPLES` 指定后才会跑。
+  样本路径可配：命令行参数 > `DO_SAMPLES`/`DO_RAR_SAMPLES`/`DO_VENDOR` 环境变量 > 默认 `./samples`。
+  新增 CI `.github/workflows/verify-web.yml`：生成样本 → 引擎 11 项 → 探测 5 项，任一 FAIL 即红。
 
 ---
 
