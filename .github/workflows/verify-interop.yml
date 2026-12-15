@@ -56,3 +56,5 @@ jobs:
             exit 1
           }
           Write-Host "退出码契约 OK"
+          # 上一条 python 故意返回 2，$LASTEXITCODE 会残留成 2；这里显式清零，否则步骤被判失败
+          exit 0
