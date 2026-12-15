@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>do压缩包 · 网页版（不联网解压）</title>
+<meta name="description" content="把 zip / tar / gz 拖进浏览器就能看内容、拿文件，全程不联网、不上传。">
+<style>
+  :root{
+    --purple:#6b2fd6; --purple-dark:#4a1fa0; --bg:#f6f4ff; --card:#fff;
+    --ink:#1f1b2e; --muted:#6b6580; --line:#e4def7; --ok:#0d7a52; --warn:#a35a00; --err:#b3261e;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#151221; --card:#1e1a2e; --ink:#efeaff; --muted:#a9a2c4; --line:#2e2843; --ok:#4ade9b; --warn:#ffb454; --err:#ff8a80; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{padding:30px 20px 10px;text-align:center}
+  h1{margin:0 0 6px;font-size:24px;letter-spacing:.5px}
+  .sub{color:var(--muted);font-size:13px}
+  .badge{display:inline-block;margin-top:12px;padding:3px 12px;border-radius:999px;
+    background:rgba(107,47,214,.12);color:var(--purple);font-size:12px;font-weight:600}
+  main{max-width:900px;margin:0 auto;padding:0 20px 50px}
+  .drop{margin:22px 0 16px;padding:38px 20px;border:2px dashed var(--line);border-radius:16px;
+    background:var(--card);text-align:center;cursor:pointer;transition:.15s}
+  .drop:hover,.drop.over{border-color:var(--purple);background:rgba(107,47,214,.06)}
+  .drop strong{display:block;font-size:16px;margin-bottom:6px}
+  .drop span{color:var(--muted);font-size:13px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0}
+  button{font:inherit;padding:9px 16px;border-radius:10px;border:1px solid var(--line);
+    background:var(--card);color:var(--ink);cursor:pointer}
+  button.primary{background:var(--purple);border-color:var(--purple);color:#fff;font-weight:600}
+  button.primary:hover{background:var(--purple-dark)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+  .meta{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+  .meta b{color:var(--ink);font-weight:600}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+  th{color:var(--muted);font-weight:600;font-size:12.5px}
+  td.name{word-break:break-all}
+  td.act{width:80px;text-align:right}
+  .tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:600;
+    background:rgba(107,47,214,.12);color:var(--purple);margin-left:6px}
+  .msg{padding:10px 14px;border-radius:10px;margin:12px 0;font-size:13.5px}
+  .msg.err{background:rgba(179,38,30,.1);color:var(--err)}
+  .msg.ok{background:rgba(13,122,82,.1);color:var(--ok)}
+  .msg.warn{background:rgba(163,90,0,.12);color:var(--warn)}
+  footer{text-align:center;color:var(--muted);font-size:12px;padding:0 20px 40px}
+  a{color:var(--purple)}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>do压缩包 · 网页版</h1>
+  <div class="sub">把包拖进来就能看、就能拿。</div>
+  <div class="badge">文件不出这台电脑 · 不上传 · 不联网</div>
+</header>
+
+<main>
+  <div class="drop" id="drop">
+    <strong>拖一个压缩包到这里，或点一下选择文件</strong>
+    <span>支持 zip / tar / tar.gz / tgz / gz　·　7z、rar 请用客户端</span>
+  </div>
+  <input type="file" id="file" class="hidden">
+
+  <div id="msg"></div>
+
+  <div id="result" class="hidden">
+    <div class="card" id="info"></div>
+    <div class="card">
+      <div class="row">
+        <button class="primary" id="dl-all">全部下载（重新打包成 zip）</button>
+        <button id="expand">展开里面的压缩包</button>
+      </div>
+      <table id="list"></table>
+    </div>
+  </div>
+
+  <div id="selftest" class="hidden" style="font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap"></div>
+</main>
+
+<footer>
+  网页版只做「打开看一眼 + 拿走文件」。批量、去密码、分卷、7z/rar 请用
+  <a href="https://github.com/xiaoyao12740/do-archive-toolkit/releases">客户端</a>。
+</footer>
+
+<script>/*__FFLATE__*/</script>
+<script>/*__CORE__*/</script>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var state = { name: "", size: 0, files: {}, kind: "" };
+
+  function msg(text, cls) {
+    var el = $("msg");
+    el.className = text ? "msg " + (cls || "ok") : "";
+    el.textContent = text || "";
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function saveBlob(blob, name) {
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+  }
+
+  function render() {
+    var files = state.files;
+    var keys = Object.keys(files).sort();
+    var total = 0;
+    var html = "<tr><th>路径</th><th>大小</th><th class='act'></th></tr>";
+    keys.forEach(function (k, i) {
+      var v = files[k];
+      var isDir = /\/$/.test(k);
+      total += v.length;
+      html += "<tr><td class='name'>" + escapeHtml(k) + (isDir ? "<span class='tag'>目录</span>" : "") +
+        "</td><td>" + (isDir ? "—" : Core.human(v.length)) + "</td>" +
+        "<td class='act'>" + (isDir ? "" : "<button data-i='" + i + "'>下载</button>") + "</td></tr>";
+    });
+    var list = $("list");
+    list.innerHTML = html;
+    Array.prototype.forEach.call(list.querySelectorAll("button[data-i]"), function (b) {
+      b.onclick = function () {
+        var k = keys[+b.getAttribute("data-i")];
+        saveBlob(new Blob([files[k]], { type: "application/octet-stream" }), k.replace(/\/$/, "").split("/").pop() || "file");
+      };
+    });
+
+    var nested = Core.nestedArchives(files);
+    $("info").innerHTML =
+      "<div class='meta'>" +
+      "<span>文件：<b>" + escapeHtml(state.name) + "</b></span>" +
+      "<span>识别为：<b>" + state.kind + "</b></span>" +
+      "<span>包体：<b>" + Core.human(state.size) + "</b></span>" +
+      "<span>条目：<b>" + keys.length + "</b></span>" +
+      "<span>解压后约：<b>" + Core.human(total) + "</b>" +
+      (state.size > 0 ? "（原包的 " + (total / state.size * 100).toFixed(1) + "%）" : "") + "</span>" +
+      "</div>";
+    var btn = $("expand");
+    btn.disabled = nested.length === 0;
+    btn.textContent = nested.length ? "展开里面的 " + nested.length + " 个压缩包" : "里面没有可展开的压缩包";
+    btn.onclick = function () { expandNested(nested); };
+    $("result").className = "";
+  }
+
+  function expandNested(list) {
+    var merged = {}, added = 0, failed = [];
+    list.forEach(function (p) {
+      try {
+        var r = Core.parse(p.split("/").pop(), state.files[p]);
+        var dir = p.replace(/[^/]+$/, "");
+        Object.keys(r.files).forEach(function (k) {
+          var key = dir + k;
+          if (!(key in merged)) { merged[key] = r.files[k]; added++; }
+        });
+      } catch (e) {
+        failed.push(p.split("/").pop() + "（" + e.message + "）");
+      }
+    });
+    Object.keys(merged).forEach(function (k) { state.files[k] = merged[k]; });
+    render();
+    msg("展开完成：新增 " + added + " 个条目" + (failed.length ? "；跳过 " + failed.join("；") : ""),
+        failed.length ? "warn" : "ok");
+  }
+
+  function handleFile(f) {
+    msg("");
+    if (f.size > 300 * 1024 * 1024) {
+      msg("这个包有 " + Core.human(f.size) + "，浏览器里解压很吃内存，建议用客户端。仍要试请稍等。", "warn");
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var r = Core.parse(f.name, reader.result);
+        state = { name: f.name, size: f.size, files: r.files, kind: r.kind };
+        render();
+        if (!Object.keys(r.files).length) msg("读到了，但里面是空的（0 个条目）", "warn");
+      } catch (e) {
+        msg(e.message, "err");
+        $("result").className = "hidden";
+      }
+    };
+    reader.onerror = function () { msg("读文件失败", "err"); };
+    reader.readAsArrayBuffer(f);
+  }
+
+  var drop = $("drop");
+  drop.onclick = function () { $("file").click(); };
+  $("file").onchange = function (e) { if (e.target.files[0]) handleFile(e.target.files[0]); };
+  ["dragenter", "dragover"].forEach(function (t) {
+    drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add("over"); });
+  });
+  ["dragleave", "drop"].forEach(function (t) {
+    drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.remove("over"); });
+  });
+  drop.addEventListener("drop", function (e) {
+    var f = e.dataTransfer.files[0];
+    if (f) handleFile(f);
+  });
+
+  $("dl-all").onclick = function () {
+    var keys = Object.keys(state.files).filter(function (k) { return !/\/$/.test(k); });
+    if (!keys.length) { msg("这个包里没有可下载的文件", "warn"); return; }
+    var payload = {};
+    keys.forEach(function (k) { payload[k] = state.files[k]; });
+    try {
+      var zipped = fflate.zipSync(payload, { level: 6 });
+      var base = state.name.replace(/\.(zip|7z|rar|tar|gz|tgz)$/i, "") || "解压结果";
+      saveBlob(new Blob([zipped], { type: "application/zip" }), base + "_解出.zip");
+      msg("已重新打包 " + keys.length + " 个文件，开始下载", "ok");
+    } catch (e) {
+      msg("打包失败：" + e.message, "err");
+    }
+  };
+
+  // 自测钩子：?selftest=1 时自动解同目录 sample.zip，把结论写进 DOM，供无头浏览器校验
+  if (/[?&]selftest=1/.test(location.search)) {
+    var box = $("selftest");
+    box.className = "";
+    fetch("sample.zip").then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
+      var r = Core.parse("sample.zip", buf);
+      var keys = Object.keys(r.files).sort();
+      state = { name: "sample.zip", size: buf.byteLength, files: r.files, kind: r.kind };
+      render();
+      box.textContent = "SELFTEST_OK kind=" + r.kind + " count=" + keys.length + " | " + keys.join(",");
+      document.title = "SELFTEST_OK " + keys.length;
+    }).catch(function (e) {
+      box.textContent = "SELFTEST_FAIL " + e.message;
+      document.title = "SELFTEST_FAIL";
+    });
+  }
+})();
+</script>
+</body>
+</html>

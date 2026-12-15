@@ -26,3 +26,5 @@ android/source/.idea/
 
 # release staging
 _release/
+# 忽略构建中间产物
+web/_chk*.js
