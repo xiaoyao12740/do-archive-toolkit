@@ -60,7 +60,13 @@ object ArchiveEngine {
                 Format.LZ4 -> extractLz4Chain(file, dest, password, onProgress)
                 Format.BZIP2 -> extractBzip2(file, dest, onProgress)
                 Format.RAR -> extractRar(file, dest, password)
-                Format.SEVENZ -> extractSevenz(file, dest, password, onProgress)
+                Format.SEVENZ -> {
+                    // A3：极端 7z（"每字节一个块"的膨胀样本）会把内存打爆。
+                    // 先用 header 信息做一次廉价预检，能快速失败就别等 OOM。
+                    val blocked = sevenzGuard(file)
+                    if (blocked != null) Result(false, blocked)
+                    else extractSevenz(file, dest, password, onProgress)
+                }
                 else -> Result(false, "无法识别的压缩格式: ${file.name}")
             }
         } catch (e: OutOfMemoryError) {
@@ -317,6 +323,31 @@ object ArchiveEngine {
         } catch (e: Exception) {
             return Result(false, e.message ?: "bzip2 解压失败")
         }
+    }
+
+    /**
+     * A3：7z 极端样本预检。
+     *
+     * "每字节一个 Block" 这类教学/压力样本，条目数极多而包体极小。安卓端解压会为每个
+     * folder 分配解码缓冲，最终 OOM 闪退。这里用 header 的条目数与包体做一次廉价判断：
+     * 平均每条目不足 64 字节且条目超过 2 万，判为极端结构，直接快速失败并给出可执行建议。
+     *
+     * 加密包读不到可信的 header，一律放行（交给正常的密码流程）。
+     */
+    private fun sevenzGuard(file: File): String? = try {
+        val meta = ArchiveProbe.probe(file)
+        if (meta.encrypted == true) null
+        else {
+            val files = meta.files
+            val size = file.length()
+            if (files > 20000 && size > 0 && size / files < 64) {
+                "该 7z 结构异常：$files 个条目、平均每条目仅 ${size / files} 字节，" +
+                    "属于「每字节一个块」类的极端样本。安卓端解压极易内存不足，" +
+                    "建议改用电脑端 7-Zip 处理（本包不会被改动）"
+            } else null
+        }
+    } catch (e: Exception) {
+        null
     }
 
     /** 7z：加密走 sevenzipjbinding（官方 7-Zip，AES 加密完整解压）；无加密走 libarchive/纯 Java */
