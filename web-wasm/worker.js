@@ -23,6 +23,7 @@ var wasmBin = null;
 var LIMIT_PACK = 600 * 1024 * 1024;    // 单包（含分卷合计）上限
 var LIMIT_UNPACK = 768 * 1024 * 1024;  // 解压后总量上限
 var SOFT_UNPACK = 300 * 1024 * 1024;   // 超过这个先提醒一句"会慢"，仍允许继续
+var LIMIT_ENTRIES = 20000;             // 条目数硬上限（MEMFS 里每个条目都要占元数据，条目爆掉比体积先炸）
 
 function human(n) {
   if (n < 1024) return n + " B";
@@ -401,6 +402,16 @@ self.onmessage = async function (ev) {
         });
         return;
       }
+      if (info.count > LIMIT_ENTRIES) {
+        self.postMessage({
+          type: "fail",
+          useClient: true,
+          reason:
+            "这个包有 " + info.count + " 个条目，超过网页版条目上限 " + LIMIT_ENTRIES +
+            " 个。条目太多时浏览器的内存文件系统会先崩掉，请用 Windows / 安卓客户端解。"
+        });
+        return;
+      }
       if (info.total > SOFT_UNPACK) {
         log("提示：解压后约 " + human(info.total) + "，偏大，网页版会慢一些、也吃内存，卡住的话换客户端更稳");
       }
@@ -425,6 +436,14 @@ self.onmessage = async function (ev) {
     var total = 0;
     var i;
     for (i = 0; i < files.length; i++) total += files[i].data.length;
+    // 探测值和实际条目可能不一致（伪造包头），按实际条目再判一次
+    if (files.length > LIMIT_ENTRIES) {
+      self.postMessage({
+        type: "fail",
+        reason: "实际解出 " + files.length + " 个条目，超过网页版上限 " + LIMIT_ENTRIES + " 个，请用客户端处理"
+      });
+      return;
+    }
     if (total > totalLimit) {
       self.postMessage({
         type: "fail",
