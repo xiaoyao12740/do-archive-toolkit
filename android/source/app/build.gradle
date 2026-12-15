@@ -3,6 +3,34 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// ---- 签名凭据读取（不入 Git）----
+// 优先级：环境变量 > android/source/keystore.properties > 项目根 keystore.properties
+def ksProps = new Properties()
+def ksFileCandidates = [rootProject.file('keystore.properties'), rootProject.file('../keystore.properties')]
+for (f in ksFileCandidates) {
+    if (f.exists()) { f.withInputStream { ksProps.load(it) }; break }
+}
+def ksEnv = { String key, String prop ->
+    (System.getenv(key) ?: ksProps.getProperty(prop) ?: '').toString().trim()
+}
+def ksStoreFile = ksEnv('DO_STORE_FILE', 'storeFile')
+def ksStorePass = ksEnv('DO_STORE_PASS', 'storePassword')
+def ksKeyAlias  = ksEnv('DO_KEY_ALIAS',  'keyAlias')
+def ksKeyPass   = ksEnv('DO_KEY_PASS',   'keyPassword')
+def hasSigning  = ksStoreFile && ksStorePass && ksKeyAlias && ksKeyPass
+
+// Release 必须有签名：缺配置时让任务在启动时明确失败，而不是产出无名包
+gradle.taskGraph.whenReady { graph ->
+    def wantsRelease = graph.allTasks.any { it.name.toLowerCase().contains('release') &&
+        (it.name.startsWith('assemble') || it.name.startsWith('bundle') || it.name == 'validateSigningRelease') }
+    if (wantsRelease && !hasSigning) {
+        throw new GradleException(
+            '缺少 Release 签名配置。请在 android/source/keystore.properties 写入 ' +
+            'storeFile / storePassword / keyAlias / keyPassword（该文件不入 Git，模板见 keystore.properties.example），' +
+            '或设置环境变量 DO_STORE_FILE / DO_STORE_PASS / DO_KEY_ALIAS / DO_KEY_PASS。')
+    }
+}
+
 android {
     namespace 'com.example.extractor'
     compileSdk 34
@@ -20,20 +48,24 @@ android {
     }
 
     signingConfigs {
-        release {
-            storeFile file('D:/AndroidDev/xiaoyao12740-release.jks')
-            storePassword 'extractor2026'
-            keyAlias 'xiaoyao12740'
-            keyPassword 'extractor2026'
-            v1SigningEnabled true
-            v2SigningEnabled true
+        // 签名凭据不入库：优先读 keystore.properties（已在 .gitignore），其次读环境变量。
+        // 缺少任一项时，Release 任务会明确失败，不会静默产出无签名或错误签名的包。
+        if (hasSigning) {
+            release {
+                storeFile file(ksStoreFile)
+                storePassword ksStorePass
+                keyAlias ksKeyAlias
+                keyPassword ksKeyPass
+                v1SigningEnabled true
+                v2SigningEnabled true
+            }
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.release
+            if (hasSigning) signingConfig signingConfigs.release
         }
     }
 

@@ -15,6 +15,10 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
+# 签名凭据（只保留 example 模板）
+keystore.properties
+android/source/keystore.properties
+
 # Android build artifacts
 android/source/.gradle/
 android/source/build/
@@ -36,3 +40,6 @@ web-wasm/package-lock.json
 web-wasm/.wrangler/
 # 测试样本由 node make_samples.js 生成，不入库
 web-wasm/samples/
+
+# PyInstaller 构建中间产物（保留源码与 tools 运行时）
+windows/build/

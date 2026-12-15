@@ -124,11 +124,27 @@ object ArchiveEngine {
         if (password != null) {
             try {
                 net.lingala.zip4j.ZipFile(work.absolutePath, password.toCharArray()).use { zf ->
-                    zf.extractAll(dest.absolutePath)
+                    // 不用 extractAll 直接落盘：先整体校验成员名，再逐条解出，路径完全由本类决定
+                    val headers = zf.fileHeaders
+                    headers.forEach { requireSafeMember(dest, it.fileName) }
+                    for (h in headers) {
+                        val out = requireSafeMember(dest, h.fileName)
+                        if (h.isDirectory) { out.mkdirs(); continue }
+                        out.parentFile?.mkdirs()
+                        zf.getInputStream(h).use { input ->
+                            out.outputStream().use { output ->
+                                val buf = ByteArray(65536); var n: Int
+                                while (input.read(buf).also { n = it } > 0) output.write(buf, 0, n)
+                            }
+                        }
+                    }
                 }
                 merged?.delete()
                 finishProgress(onProgress)
                 return Result(true)
+            } catch (e: SecurityException) {
+                merged?.delete()
+                return Result(false, e.message ?: "包内存在不安全的成员路径")
             } catch (e: Exception) {
                 merged?.delete()
                 if (!LibArchiveBridge.isAvailable()) {
@@ -141,10 +157,12 @@ object ArchiveEngine {
         return try {
             ZipFile(work, pickZipCharset(work)).use { zip ->
                 val entries = zip.entries.toList()
+                // 先整体校验成员路径，任何一项不安全立即中止，避免写到一半才失败
+                entries.forEach { requireSafeMember(dest, it.name) }
                 val totalBytes = entries.filter { !it.isDirectory }.sumOf { it.size }
                 var written = 0L; var lastPct = -1
                 for (e in entries) {
-                    val out = safeResolve(dest, e.name)
+                    val out = requireSafeMember(dest, e.name)
                     if (e.isDirectory) out.mkdirs()
                     else {
                         out.parentFile?.mkdirs()
@@ -165,6 +183,9 @@ object ArchiveEngine {
             }
             finishProgress(onProgress)
             Result(true)
+        } catch (e: SecurityException) {
+            // 路径校验失败：不再回退其它后端重解，直接上报
+            Result(false, e.message ?: "包内存在不安全的成员路径")
         } catch (e: Exception) {
             if (LibArchiveBridge.isAvailable()) extractNative(file, dest, password)
             else Result(false, e.message ?: "zip 解压失败")
@@ -212,10 +233,15 @@ object ArchiveEngine {
                     val gz = org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream(base)
                     val gzBuf = java.io.BufferedInputStream(gz)
                     if (isUstar(gzBuf)) {
+                        firstUnsafeTarMember(file, dest, true)?.let {
+                            return Result(false, "包内存在不安全的成员路径，已中止解压：$it")
+                        }
                         org.apache.commons.compress.archivers.tar.TarArchiveInputStream(gzBuf).use { tar ->
                             var entry = tar.nextEntry
                             while (entry != null) {
-                                val out = safeResolve(dest, entry.name)
+                                if (isSpecialEntry(entry)) { entry = tar.nextEntry; continue }
+                                val out = safeResolveStrict(dest, entry.name)
+                                    ?: throw SecurityException("包内存在不安全的成员路径，已中止解压：${entry.name}")
                                 if (entry.isDirectory) out.mkdirs()
                                 else {
                                     out.parentFile?.mkdirs()
@@ -227,19 +253,26 @@ object ArchiveEngine {
                         Result(true)
                     } else {
                         // 纯 gzip：优先用 gzip 头里的原始文件名，否则用包名去 .gz
+                        // 头部文件名属于压缩包自带内容，按不可信输入处理：不安全即拒绝，不改名后继续写
                         val meta = gz.getMetaData()
                         val innerName = meta?.getFilename()?.takeIf { it.isNotBlank() }
                             ?: file.name.removeSuffix(".gz").removeSuffix(".GZ")
-                        val out = File(dest, innerName)
+                        val out = safeResolveStrict(dest, innerName)
+                            ?: return Result(false, "包内记录的文件名不安全，已中止解压：$innerName")
                         out.parentFile?.mkdirs()
                         copyCounted(gzBuf, out.outputStream(), packSize, onProgress)
                         Result(true)
                     }
                 } else {
+                    firstUnsafeTarMember(file, dest, false)?.let {
+                        return Result(false, "包内存在不安全的成员路径，已中止解压：$it")
+                    }
                     org.apache.commons.compress.archivers.tar.TarArchiveInputStream(base).use { tar ->
                         var entry = tar.nextEntry
                         while (entry != null) {
-                            val out = safeResolve(dest, entry.name)
+                            if (isSpecialEntry(entry)) { entry = tar.nextEntry; continue }
+                            val out = safeResolveStrict(dest, entry.name)
+                                ?: throw SecurityException("包内存在不安全的成员路径，已中止解压：${entry.name}")
                             if (entry.isDirectory) out.mkdirs()
                             else {
                                 out.parentFile?.mkdirs()
@@ -371,10 +404,10 @@ object ArchiveEngine {
                 var entry = sevenZ.nextEntry
                 while (entry != null) {
                     val name = entry.name
+                    val out = requireSafeMember(dest, name)
                     if (entry.isDirectory) {
-                        safeResolve(dest, name).mkdirs()
+                        out.mkdirs()
                     } else {
-                        val out = safeResolve(dest, name)
                         out.parentFile?.mkdirs()
                         java.io.FileOutputStream(out).use { fos ->
                             val buf = ByteArray(8192)
@@ -433,7 +466,7 @@ object ArchiveEngine {
                     var written = 0L; var lastPct = -1
                     var entry = sz.nextEntry
                     while (entry != null) {
-                        val out = safeResolve(dest, entry.name)
+                        val out = requireSafeMember(dest, entry.name)
                         if (entry.isDirectory) out.mkdirs()
                         else {
                             out.parentFile?.mkdirs()
@@ -471,12 +504,53 @@ object ArchiveEngine {
         }
     }
 
-    /** 防路径穿越：把 entry 名称安全映射到 dest 内 */
-    private fun safeResolve(dest: File, name: String): File {
-        val cleaned = name.replace('\\', '/').trimStart('/')
-        return File(dest, cleaned).canonicalFile.let {
-            if (!it.path.startsWith(dest.canonicalFile.path + File.separator)) File(dest, "extracted_" + cleaned.replace('/', '_'))
-            else it
+    /** 预扫 tar 成员名：返回第一个不安全成员，null 表示全部安全（先校验、后落地，避免写一半） */
+    private fun firstUnsafeTarMember(file: File, dest: File, gzipped: Boolean): String? {
+        return try {
+            java.io.BufferedInputStream(java.io.FileInputStream(file)).use { b ->
+                val src: java.io.InputStream =
+                    if (gzipped) java.io.BufferedInputStream(
+                        org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream(b)
+                    ) else b
+                org.apache.commons.compress.archivers.tar.TarArchiveInputStream(src).use { tar ->
+                    var e = tar.nextEntry
+                    while (e != null) {
+                        if (!isSpecialEntry(e) && safeResolveStrict(dest, e.name) == null) return e.name
+                        e = tar.nextEntry
+                    }
+                }
+            }
+            null
+        } catch (ex: Exception) {
+            null
         }
     }
+
+    /**
+     * 严格防路径穿越：把成员名映射到 dest 内，遇到不可信的名字直接拒绝（返回 null）。
+     * 拒绝的情况：空名、绝对路径、盘符路径、UNC 路径、含 .. 段、规范化后逃出 dest、含 NUL。
+     */
+    private fun safeResolveStrict(dest: File, name: String): File? {
+        if (name.isBlank() || name.indexOf('\u0000') >= 0) return null
+        val unified = name.replace('\\', '/').trim()
+        if (unified.isEmpty()) return null
+        if (unified.startsWith("/")) return null                      // 绝对路径 / UNC
+        if (unified.length >= 2 && unified[1] == ':') return null     // 盘符路径
+        for (seg in unified.split('/')) if (seg == "..") return null  // 上级目录穿越
+        val base = dest.canonicalFile
+        val target = File(base, unified).canonicalFile
+        val basePath = base.path
+        if (target.path != basePath && !target.path.startsWith(basePath + File.separator)) return null
+        return target
+    }
+
+    /** 校验单个成员名，不安全即抛异常中止，绝不改名后继续写 */
+    private fun requireSafeMember(dest: File, name: String): File =
+        safeResolveStrict(dest, name)
+            ?: throw SecurityException("包内存在不安全的成员路径，已中止解压：$name")
+
+    /** tar 成员中的链接/设备/FIFO：不创建，避免后期借链接写到目标目录之外 */
+    private fun isSpecialEntry(entry: org.apache.commons.compress.archivers.tar.TarArchiveEntry): Boolean =
+        entry.isSymbolicLink || entry.isLink || entry.isCharacterDevice ||
+            entry.isBlockDevice || entry.isFIFO
 }

@@ -405,6 +405,59 @@ def process_lz4(group):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+def estimate_unpacked(path):
+    """用 7-Zip 列表估算解压后总字节与条目数；取不到返回 (None, None)"""
+    if not SEVEN_ZIP:
+        return None, None
+    try:
+        r = subprocess.run([SEVEN_ZIP, "l", str(path), "-slt", "-bsp0"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return None, None
+        total = 0
+        count = 0
+        for line in r.stdout.decode("utf-8", "ignore").splitlines():
+            if line.startswith("Size = "):
+                try:
+                    total += int(line[7:].strip())
+                    count += 1
+                except ValueError:
+                    pass
+        return (total if count else None), (count or None)
+    except Exception:
+        return None, None
+
+
+def preflight_space(archive, dest_dir):
+    """
+    解压前预检（安全审计 P1-1）：磁盘余量不足时先停，不写半截再失败。
+    同时监测异常压缩率，只提示不阻断。返回 True 表示可以继续解压。
+    """
+    total, count = estimate_unpacked(archive)
+    if not total:
+        return True
+    try:
+        free = shutil.disk_usage(str(dest_dir)).free
+    except Exception:
+        return True
+    try:
+        pack = Path(archive).stat().st_size
+    except Exception:
+        pack = 0
+    if pack and count and total > 0 and total / pack > 200 and total > 2 * 1024 ** 3:
+        log(f"注意：压缩率异常偏高（约 {int(total / pack)} 倍，解出约 {human(total)}），"
+            + " / unusual compression ratio")
+    need = total + min(64 * 1024 * 1024, max(total, 1))
+    if free >= need:
+        return True
+    log(f"磁盘空间不足：解压后约需 {human(total)}，目标盘剩余 {human(free)}"
+        + " / not enough disk space")
+    if sys.stdin.isatty():
+        return ask_yes_no("空间不足，仍要继续吗？(y/N): ", default=False)
+    return False
+
+
 def process_one(path, password=None):
     g = build_volume_group(path)
     if not g:
@@ -419,6 +472,10 @@ def process_one(path, password=None):
             return [], STATUS_NOT_ARCHIVE
     if atype == "lz4":
         return process_lz4(g)
+
+    if not preflight_space(g.entry, g.entry.parent):
+        log("空间不足，已跳过该包并保留原文件")
+        return [], STATUS_OTHER
 
     attempts = [password] if password is not None else [None] + list(PASSWORD_LIST)
     log(T("extracting") + g.entry.name + f"  [{atype}]")
@@ -621,6 +678,34 @@ def verify_archive(path, password=None):
         return False, str(e)
 
 
+def verify_volume_set(first_part, password=None):
+    """
+    分卷集合独立校验（对应安全审计 P1-2）：
+    1) 编号必须从 .001 起连续、无缺口；
+    2) 用 7-Zip 以第一片为入口读整个集合，缺卷/损坏/口令不符都会失败。
+    返回 (ok, 说明)。只有 ok 为真才允许执行 del_after 删除源文件。
+    """
+    first_part = Path(first_part)
+    m = re.match(r"^(?P<base>.*)\.(\d{3})$", first_part.name)
+    if not m:
+        return False, "不是标准分卷命名（.001 起）"
+    stem = first_part.parent / m.group("base")
+    nums = []
+    for p in stem.parent.glob(stem.name + ".*"):
+        tail = p.name[len(stem.name):]
+        if tail.startswith(".") and tail[1:].isdigit():
+            nums.append(int(tail[1:]))
+    if not nums:
+        return False, "未发现任何分卷编号"
+    nums.sort()
+    if nums != list(range(1, len(nums) + 1)):
+        return False, f"分卷编号不连续：{nums}"
+    ok, detail = verify_archive(first_part, password)
+    if not ok:
+        return False, f"分卷集合无法完整读取（{detail}）"
+    return True, f"{len(nums)} 片连续，{detail}"
+
+
 def run_compress(sources, out_path, fmt="7z", password=None, volume=None,
                  del_after=False, dry_run=False, target_size=None):
     """
@@ -679,6 +764,17 @@ def run_compress(sources, out_path, fmt="7z", password=None, volume=None,
                     dst = unique_path(dst)
                 part.replace(dst)
                 produced.append(dst)
+            # 分卷必须独立校验整条集合，校验不过就不删源、不报成功
+            vol_ok, vol_detail = verify_volume_set(produced[0], password)
+            if not vol_ok:
+                log(f"分卷校验失败（{vol_detail}），已清理分卷产物并保留全部源文件")
+                for p in produced:
+                    try:
+                        p.unlink()
+                    except Exception:
+                        pass
+                return False
+            log(f"分卷校验通过：{vol_detail}")
         else:
             if not tmp.is_file() or tmp.stat().st_size == 0:
                 log("产物为空，已丢弃")
@@ -1125,6 +1221,43 @@ def find_rar_exe():
     return shutil.which("Rar") or shutil.which("rar")
 
 
+def _tar_member_unsafe_reason(dest, member):
+    """
+    校验单个 tar 成员是否允许落地到 dest 内。
+    返回 None 表示安全；返回字符串表示拒绝原因。
+    拒绝：空名、NUL、绝对路径、盘符、UNC、.. 穿越、符号/硬链接、设备/FIFO、
+          含 NTFS 备用数据流写法、规范化后逃出 dest。
+    """
+    name = member.name or ""
+    if not name or "\x00" in name:
+        return "成员名为空或含 NUL 字符"
+    unified = name.replace("\\", "/")
+    if unified.startswith("//"):
+        return f"UNC 路径：{name}"
+    if unified.startswith("/"):
+        return f"绝对路径：{name}"
+    if len(unified) >= 2 and unified[1] == ":":
+        return f"盘符路径：{name}"
+    parts = [p for p in unified.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        return f"含上级目录引用：{name}"
+    if any(len(p) == 2 and p[1] == ":" for p in parts):
+        return f"内嵌盘符：{name}"
+    if any(":" in p for p in parts):
+        return f"含备用数据流写法：{name}"
+    if member.issym() or member.islnk():
+        return f"链接成员（不创建）：{name}"
+    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+        return f"设备或 FIFO 成员（不创建）：{name}"
+    base = Path(dest).resolve()
+    target = (base / Path(*parts)).resolve() if parts else base
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return f"规范化后逃出目标目录：{name}"
+    return None
+
+
 def u_test(archive, pwd):
     """只测密码，不落地解压"""
     fmt = unlock_fmt(archive)
@@ -1145,7 +1278,21 @@ def u_extract(archive, pwd, dest):
     if fmt in ("tar", "targz", "tarbz2"):
         try:
             with tarfile.open(str(archive), "r:*") as tf:
-                tf.extractall(str(dest))
+                # 先全量校验成员路径，任何一项不安全都不落地任何文件
+                unsafe = []
+                for m in tf.getmembers():
+                    why = _tar_member_unsafe_reason(dest, m)
+                    if why:
+                        unsafe.append(why)
+                if unsafe:
+                    return False, ("包内存在不安全的成员，已中止解压且未写入任何文件："
+                                   + "；".join(unsafe[:5])
+                                   + (f"（共 {len(unsafe)} 项）" if len(unsafe) > 5 else ""))
+                # 校验通过：优先用标准库 data filter（3.12+ 默认具备），它再做一次同等约束
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(str(dest), filter="data")
+                else:
+                    tf.extractall(str(dest))
             return True, "ok"
         except Exception as e:
             return False, str(e)
