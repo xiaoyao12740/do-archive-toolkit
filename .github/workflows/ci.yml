@@ -1,0 +1,101 @@
+name: CI
+
+# 统一 CI：四套实现各自的最小可验证集合。
+# - Windows（Python）：TAR 路径安全 + 分卷完整性 + SHA256SUMS 工具单测（带真实 7z 样本）
+# - Web（纯 JS）：格式识别与 tar 解析自检
+# - Android（Kotlin/JVM）：解压引擎路径安全单测 + Debug 构建（不需要真机）
+# - 完整性：SHA256SUMS 严格校验（清单外新增文件也算失败）
+#
+# 原则：不为了让 CI 变绿而删测试、降断言、加 skip。真跑不过就红着。
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    name: Windows 单元测试（tar 安全 / 分卷 / SHA256SUMS）
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 7-Zip 可用性自检（分卷用例依赖它）
+        shell: pwsh
+        run: |
+          $sz = "windows/tools/7-Zip/7z.exe"
+          if (-not (Test-Path $sz)) { Write-Error "仓库内的 7z.exe 缺失"; exit 1 }
+          & $sz | Select-Object -First 2
+
+      - name: Windows 端测试（tar 安全 + 分卷）
+        run: python -m unittest discover -s windows/tests -t . -v
+
+      - name: 工具测试（SHA256SUMS）
+        run: python -m unittest discover -s tools/tests -t . -v
+
+  web-core-tests:
+    name: Web 核心逻辑自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: web/core.js 自检
+        run: node web/test_core.js
+
+  android:
+    name: Android 单元测试 + Debug 构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: 解压引擎路径安全单测（JVM，无需真机）
+        working-directory: android/source
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Debug 构建
+        working-directory: android/source
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: 上传测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-report
+          path: android/source/app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: warn
+
+  integrity:
+    name: SHA256SUMS 完整性校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 校验清单（含清单外新增文件检查）
+        run: python tools/sha256sums.py verify --strict
