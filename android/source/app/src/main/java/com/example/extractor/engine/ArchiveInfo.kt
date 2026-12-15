@@ -164,6 +164,52 @@ object ArchiveProbe {
     }
 
     /** 从磁盘文件头部嗅格式名，最多读 300 字节 */
+    /** 轻量判断：是否为加密 ZIP。只看首个非目录条目的加密标志（bit 0 或 AES 方法 99），不读数据 */
+    fun isEncryptedZip(f: File): Boolean {
+        return try {
+            ZipFile(f, Charsets.UTF_8.name()).use { zip ->
+                val it = zip.entries
+                while (it.hasMoreElements()) {
+                    val e = it.nextElement()
+                    if (e.isDirectory) continue
+                    if (e.generalPurposeBit?.usesEncryption() == true) return true
+                }
+                false
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 用 zip4j 实际解一遍首个文件条目，判断密码是否正确。
+     * AES 包要读完整个条目才会做 MAC 校验，所以这里读到结束或 64 MiB 上限为止；
+     * 仅用于交互式输入后的即时反馈，不落盘、不记录密码。
+     */
+    fun verifyZipPassword(f: File, pwd: String): Boolean {
+        return try {
+            val z = net.lingala.zip4j.ZipFile(f, pwd.toCharArray())
+            try {
+                val h = z.fileHeaders.firstOrNull { !it.isDirectory } ?: return false
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                z.getInputStream(h).use { ins ->
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > 64L * 1024 * 1024) break
+                    }
+                }
+                true
+            } finally {
+                z.close()
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     fun headerOf(f: File): String? = try {
         val buf = ByteArray(300)
         var n = 0

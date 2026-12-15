@@ -756,6 +756,48 @@ class MainActivity : AppCompatActivity() {
             getString(if (cbDelSource.isChecked) R.string.status_on else R.string.status_off))
     }
 
+    /**
+     * 加密 ZIP 的密码询问。密码只在本次解压中通过既有 pwd 通道交给 Service，
+     * 不写入解密本、不落盘、不打日志；校验不通过时保留弹窗重新输入。
+     */
+    private fun promptZipPassword(f: java.io.File, wrong: Boolean = false) {
+        val input = EditText(this)
+        input.hint = "请输入解压密码"
+        input.setSingleLine(true)
+        input.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        if (wrong) {
+            input.error = "密码不正确"
+            tvLog.text = "密码不正确，请重新输入（尚未开始解压，未写入任何文件）"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🔒 此压缩包已加密")
+            .setMessage(
+                "「${f.name}」需要密码才能解压。\n" +
+                    "• 密码只用于本次解压，不会保存到解密本\n" +
+                    "• 取消则不解压，也不会留下任何文件"
+            )
+            .setView(input)
+            .setPositiveButton("继续解压") { _, _ ->
+                val p = input.text?.toString().orEmpty()
+                if (p.isBlank()) {
+                    tvLog.text = "未输入密码，已取消解压（未写入任何文件）"
+                    return@setPositiveButton
+                }
+                tvLog.text = "正在校验密码…"
+                Thread {
+                    val ok = com.example.extractor.engine.ArchiveProbe.verifyZipPassword(f, p)
+                    runOnUiThread {
+                        if (ok) startExtract(p) else promptZipPassword(f, wrong = true)
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消") { _, _ ->
+                tvLog.text = "已取消解压（未创建任何文件）"
+            }
+            .show()
+    }
+
     private fun startExtract(pwd: String? = null) {
         val path = rootPath
         if (path.isNullOrEmpty()) {
@@ -765,6 +807,16 @@ class MainActivity : AppCompatActivity() {
         if (!ensureStoragePermission()) {
             tvLog.text = "需要先授权“所有文件访问权限”，授权后请重新点开始解压"
             return
+        }
+        // 加密 ZIP：启动前先问密码。只拦截单个 ZIP 文件；目录批量仍按原逻辑用解密本逐个尝试
+        if (pwd.isNullOrBlank()) {
+            val one = java.io.File(path)
+            if (one.isFile && one.name.lowercase().endsWith(".zip") &&
+                runCatching { com.example.extractor.engine.ArchiveProbe.isEncryptedZip(one) }.getOrDefault(false)
+            ) {
+                promptZipPassword(one)
+                return
+            }
         }
         android.util.Log.d("XTR", "startExtract path=$path testDel=$testDelOverride")
         val intent = Intent(this, ExtractService::class.java).apply {
