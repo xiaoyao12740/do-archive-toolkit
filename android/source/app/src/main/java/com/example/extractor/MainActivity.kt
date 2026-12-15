@@ -19,12 +19,14 @@ import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.ArrayAdapter
 import android.widget.Spinner
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -52,12 +54,15 @@ class MainActivity : AppCompatActivity() {
     private var testDelOverride: Boolean? = null
     private val tierButtons = mutableMapOf<String, Button>()
     private var rootPath: String? = null
+    /** 选中的 SAF URI：包体检 / 去密码走 SAF 流读写，不依赖“所有文件访问”权限 */
+    private var rootUri: android.net.Uri? = null
     private val logBuffer = mutableListOf<String>()
     private val maxLogLines = 500
 
     private val pickDir = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             rootPath = uriToPath(uri)
+            rootUri = uri
             tvPath.text = rootPath ?: "无法解析路径"
         }
     }
@@ -66,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             rootPath = uriToPathFile(uri)
+            rootUri = uri
             tvPath.text = rootPath ?: "无法解析路径"
         }
     }
@@ -243,6 +249,8 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnPickDir).setOnClickListener { showPickTargetDialog() }
         findViewById<Button>(R.id.btnStart).setOnClickListener { startExtract() }
+        findViewById<Button>(R.id.btnInspect).setOnClickListener { inspectTarget() }
+        findViewById<Button>(R.id.btnUnlock).setOnClickListener { unlockTarget() }
         findViewById<Button>(R.id.btnPassword).setOnClickListener {
             startActivity(Intent(this, PasswordActivity::class.java))
         }
@@ -299,10 +307,253 @@ class MainActivity : AppCompatActivity() {
         svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
     }
 
+    /**
+     * 包体检 / 嵌套树（D1/D2）：
+     * 选中的是文件 → 直接体检；是目录 → 体检该目录下最多 20 个可识别压缩包。
+     * 全过程只读，临时解压在 cacheDir 内进行，结束即清理。
+     */
+    private fun inspectTarget() {
+        if (rootUri == null) {
+            appendLog("请先选择要体检的文件或文件夹"); return
+        }
+        val label = rootPath?.substringAfterLast('/') ?: "已选内容"
+        appendLog("🔍 正在体检：$label …")
+        val stamp = System.currentTimeMillis()
+        val stageDir = File(cacheDir, "probe_src_$stamp")
+        Thread {
+            val sb = StringBuilder()
+            val staged = try {
+                stageTarget(stageDir, true)
+            } catch (e: Exception) { emptyList<Staged>() }
+            if (staged.isEmpty()) {
+                runOnUiThread { appendLog("没读到可识别的压缩包（可换一个目录，或直接选单个文件）") }
+                stageDir.deleteRecursively()
+                return@Thread
+            }
+            for ((i, s) in staged.withIndex()) {
+                val temp = File(cacheDir, "probe_${stamp}_$i")
+                try {
+                    sb.append(com.example.extractor.engine.ArchiveProbe.report(s.local, temp))
+                } catch (e: Exception) {
+                    sb.appendLine("${s.name} 体检失败：${e.message}")
+                }
+                sb.appendLine()
+                temp.deleteRecursively()
+            }
+            stageDir.deleteRecursively()
+            runOnUiThread {
+                logBuffer.clear()
+                sb.lineSequence().filter { it.isNotBlank() }.forEach { logBuffer.add(it) }
+                tvLog.text = logBuffer.joinToString("\n")
+                svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
+            }
+        }.start()
+    }
+
+    /** 批量去密码入口：先问一次密码，再逐包逐层剥（逻辑与桌面端 unlock 一致） */
+    private fun unlockTarget() {
+        if (rootUri == null) {
+            appendLog("请先选择要去密码的压缩包或文件夹"); return
+        }
+        val input = EditText(this)
+        input.hint = "输入密码（留空 = 只处理未加密/已知密码的包）"
+        input.setSingleLine(true)
+        // 密码框：password 类型可避免输入法自动首字母大写/联想，密码区分大小写时这点很关键
+        input.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+
+        AlertDialog.Builder(this)
+            .setTitle("🔓 批量去密码")
+            .setMessage(
+                "按【原格式 · 原层数 · 原文件名】逐层去掉密码，完成后覆盖原包。\n" +
+                    "• 多层套娃会一层层剥开、再一层层套回去\n" +
+                    "• 新包校验不过（打不开/少文件）会自动保留原包\n" +
+                    "• 安卓端不能生成 rar，rar 包会原样保留"
+            )
+            .setView(input)
+            .setPositiveButton("开始") { _, _ ->
+                runUnlock(input.text.toString().trim())
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ================= SAF 适配层 =================
+    // 安卓 11+ 分区存储：没有“所有文件访问”权限时，SAF 给的 content:// 不能用 File 直接读。
+    // 统一做法：先把选中的内容复制到 cache 作为工作副本，处理完再用输出流写回原 URI。
+
+    private data class Staged(val name: String, val local: File, val uri: android.net.Uri?)
+    private val archiveExts = listOf("zip", "7z", "tar", "gz", "tgz", "bz2", "tbz", "lz4", "rar", "xz")
+
+    private fun isArchiveName(n: String): Boolean {
+        val ln = n.lowercase()
+        return archiveExts.any { ln.endsWith(".$it") }
+    }
+
+    private fun queryDocName(uri: android.net.Uri): String? = try {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+        }
+    } catch (e: Exception) { null }
+
+    /** 递归遍历 tree uri 下的所有文件文档 */
+    private fun forEachDocInTree(dirUri: android.net.Uri, depth: Int, cb: (android.net.Uri, String) -> Unit) {
+        if (depth > 6) return
+        val proj = arrayOf(
+            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        contentResolver.query(dirUri, proj, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                val nm = c.getString(1) ?: continue
+                val mime = c.getString(2)
+                if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val sub = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(dirUri, id)
+                    forEachDocInTree(sub, depth + 1, cb)
+                } else {
+                    cb(android.provider.DocumentsContract.buildDocumentUriUsingTree(dirUri, id), nm)
+                }
+            }
+        }
+    }
+
+    /** 把选中内容复制到 dstDir；onlyArchives=目录场景只挑压缩包，省空间省时间 */
+    private fun stageTarget(dstDir: File, onlyArchives: Boolean): List<Staged> {
+        val uri = rootUri ?: return emptyList()
+        dstDir.mkdirs()
+        val out = mutableListOf<Staged>()
+        val used = mutableSetOf<String>()
+        fun copyOne(docUri: android.net.Uri, name: String) {
+            if (onlyArchives && !isArchiveName(name)) return
+            var safe = name.replace('/', '_')
+            var k = 1
+            while (!used.add(safe)) { safe = "${k++}_$name" }
+            val f = File(dstDir, safe)
+            try {
+                contentResolver.openInputStream(docUri)?.use { ins -> f.outputStream().use { ins.copyTo(it) } } ?: return
+            } catch (e: Exception) {
+                try { f.delete() } catch (_: Exception) {}
+                return
+            }
+            if (f.length() > 0) out.add(Staged(safe, f, docUri))
+        }
+        try {
+            if (android.provider.DocumentsContract.isTreeUri(uri)) {
+                val tree = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
+                    uri, android.provider.DocumentsContract.getTreeDocumentId(uri)
+                )
+                forEachDocInTree(tree, 0) { docUri, name -> copyOne(docUri, name) }
+            } else {
+                copyOne(uri, queryDocName(uri) ?: "selected.bin")
+            }
+        } catch (e: Exception) { }
+        return out
+    }
+
+    /** 用新文件覆盖原 URI（SAF 唯一的写法）；返回是否成功 */
+    private fun writeBackUri(uri: android.net.Uri, src: File): Boolean = try {
+        contentResolver.openOutputStream(uri, "wt")?.use { os ->
+            src.inputStream().use { it.copyTo(os) }
+            os.flush()
+        } != null
+    } catch (e: Exception) {
+        // 少数 provider 不认 "wt"，退回 "w"
+        try {
+            contentResolver.openOutputStream(uri, "w")?.use { os ->
+                src.inputStream().use { it.copyTo(os) }
+                os.flush()
+            } != null
+        } catch (e2: Exception) { false }
+    }
+
+    private fun ui(block: () -> Unit) = runOnUiThread(block)
+
+    private fun runUnlock(pwd: String) {
+        val label = rootPath?.substringAfterLast('/') ?: "已选内容"
+        ui { appendLog("🔓 开始去密码：$label") }
+        thread {
+            val stamp = System.currentTimeMillis()
+            val work = File(cacheDir, "unlock_$stamp").apply { mkdirs() }
+            val srcDir = File(work, "src").apply { mkdirs() }
+            val bakDir = File(work, "bak").apply { mkdirs() }
+            val staged = stageTarget(srcDir, true)
+            if (staged.isEmpty()) {
+                ui { appendLog("没读到可处理的压缩包（支持 zip / 7z / tar 等）") }
+                work.deleteRecursively(); return@thread
+            }
+            val files = staged.filter {
+                com.example.extractor.engine.UnlockEngine.isSupported(it.local)
+            }.take(200)
+            staged.filterNot { s -> files.any { it.local == s.local } }.forEach { s ->
+                ui { appendLog("⏭ ${s.name}：安卓端不能按原格式重打包，已原样保留") }
+            }
+            if (files.isEmpty()) {
+                ui { appendLog("没有可去密码的包（安卓端支持 zip / 7z / tar 重打包）") }
+                work.deleteRecursively(); return@thread
+            }
+            var done = 0; var unknown = 0; var fail = 0; var skip = 0
+            files.forEachIndexed { idx, s ->
+                ui { appendLog("──────── [${idx + 1}/${files.size}] ${s.name}") }
+                // 备份原件：写回失败时用它把原包恢复回去
+                val bak = File(bakDir, "${idx}_${s.name}")
+                try { s.local.copyTo(bak, true) } catch (_: Exception) {}
+                val r = try {
+                    com.example.extractor.engine.UnlockEngine.unlockOne(
+                        s.local, pwd.ifBlank { null }, File(work, "w$idx")
+                    ) { line -> ui { appendLog("   · $line") } }
+                } catch (e: Exception) {
+                    com.example.extractor.engine.UnlockEngine.UResult(
+                        com.example.extractor.engine.UnlockEngine.Status.FAIL, "异常：${e.message}"
+                    )
+                }
+                var msg = r.message
+                if (r.status == com.example.extractor.engine.UnlockEngine.Status.DONE) {
+                    val wrote = s.uri != null && writeBackUri(s.uri, s.local)
+                    if (wrote) {
+                        done++
+                        msg = "$msg｜已写回原文件"
+                    } else {
+                        if (bak.exists() && s.uri != null) writeBackUri(s.uri, bak)
+                        fail++
+                        msg = "$msg｜⚠ 写回原文件失败，已恢复原包"
+                    }
+                } else {
+                    when (r.status) {
+                        com.example.extractor.engine.UnlockEngine.Status.UNKNOWN -> unknown++
+                        com.example.extractor.engine.UnlockEngine.Status.FAIL -> fail++
+                        com.example.extractor.engine.UnlockEngine.Status.SKIP -> skip++
+                        else -> {}
+                    }
+                }
+                val icon = when {
+                    r.status == com.example.extractor.engine.UnlockEngine.Status.DONE && msg.contains("已写回") -> "✅"
+                    else -> when (r.status) {
+                        com.example.extractor.engine.UnlockEngine.Status.DONE -> "✅"
+                        com.example.extractor.engine.UnlockEngine.Status.UNKNOWN -> "📁"
+                        com.example.extractor.engine.UnlockEngine.Status.FAIL -> "⚠"
+                        com.example.extractor.engine.UnlockEngine.Status.SKIP -> "⏭"
+                    }
+                }
+                ui { appendLog("  $icon $msg") }
+                try { bak.delete() } catch (_: Exception) {}
+            }
+            try { work.deleteRecursively() } catch (_: Exception) {}
+            ui {
+                appendLog("====== 本批完成：✅ $done ｜ 📁 未知 $unknown ｜ ⚠ 失败 $fail ｜ ⏭ 跳过 $skip")
+                appendLog("临时文件已清理：${!work.exists()}")
+            }
+        }
+    }
+
     /** 从 App 私有目录导出日志 txt 到解压根目录 */
     private fun exportLog(privateName: String, prefix: String) {
-        val root = rootPath
-        if (root.isNullOrEmpty()) { appendLog("请先选择解压目录再导出"); return }
+        val root0 = rootPath
+        if (root0.isNullOrEmpty()) { appendLog("请先选择解压目录再导出"); return }
+        // 选中单个文件时，日志写到它所在目录，而不是把文件路径当目录用
+        val root = if (File(root0).isFile) (File(root0).parent ?: root0) else root0
         val src = File(filesDir, privateName)
         if (!src.exists()) { appendLog("暂无已生成日志，请先解压一次"); return }
         try {
@@ -317,8 +568,9 @@ class MainActivity : AppCompatActivity() {
 
     /** 删除解压根目录下已导出的日志 txt */
     private fun deleteLogs(prefix: String) {
-        val root = rootPath
-        if (root.isNullOrEmpty()) { appendLog("请先选择解压目录再删除"); return }
+        val root0 = rootPath
+        if (root0.isNullOrEmpty()) { appendLog("请先选择解压目录再删除"); return }
+        val root = if (File(root0).isFile) (File(root0).parent ?: root0) else root0
         val removed = File(root).listFiles()?.filter { it.name.startsWith(prefix) && it.extension == "txt" }
             ?.onEach { it.delete() } ?: emptyList()
         appendLog(if (removed.isEmpty()) "目录下没有 ${prefix} 日志" else "已删除 ${removed.size} 个${if (prefix.contains("详细")) "详细" else "简略"}日志")
@@ -712,3 +964,5 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
+
+

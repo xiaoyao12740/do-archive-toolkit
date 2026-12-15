@@ -29,7 +29,8 @@ class PkgLog(
     val reason: String,        // 失败原因（成功为空）
     val outSize: Long,         // 解压产物大小
     val deleted: Boolean,      // 是否删除原包
-    val nestChain: List<String> = emptyList()  // 多层嵌套：逐层格式名（非嵌套=空）
+    val nestChain: List<String> = emptyList(),  // 多层嵌套：逐层格式名（非嵌套=空）
+    val integrity: String = ""                  // 完整性校验结论（含"已保留原包"原因）
 )
 
 /**
@@ -196,7 +197,7 @@ class ExtractService : Service() {
                            done: AtomicInteger, ok: AtomicInteger, fail: AtomicInteger,
                            total: Int, delSource: Boolean): PkgLog {
         val current = a.name
-        val dest = destDirFor(a)
+        val dest = uniqueDestDir(a)
         dest.mkdirs()
 
         // rar 先试密码（避免无密码加密包在 unrar 里卡住），最后才无密码；
@@ -217,8 +218,10 @@ class ExtractService : Service() {
                 if (nowMs - lastNotif > 400) {
                     lastNotif = nowMs
                     val tp = if (total > 0) (done.get() * 100 / total).coerceIn(0, 100) else 0
+                    // A6：膨胀/大包按"已用时间"给个直观参照，避免只看百分比以为卡死
+                    val secs = ((nowMs - startMs) / 1000).coerceAtLeast(0)
                     notifManager?.notify(NOTIF_ID, buildNotification(
-                        "第 ${done.get() + 1}/$total 个 · 包内 $pct% · 成功${ok.get()}/失败${fail.get()}",
+                        "第 ${done.get() + 1}/$total 个 · 包内 $pct% · 已用 ${secs}s · 成功${ok.get()}/失败${fail.get()}",
                         tp, 100, current))
                 }
             }
@@ -232,19 +235,36 @@ class ExtractService : Service() {
             try { Thread.sleep(300) } catch (_: InterruptedException) {}
             result = tryExtract(a, dest, passwords, fmt, onProg)
         }
+
+        // ===== P0 完整性闸门（第一层解完立刻校验，绝不"以为成功就删原包"）=====
+        var integrity = ""
+        var complete = false
+        if (result.ok) {
+            val g = verifyFirstLayer(a, dest)
+            complete = g.ok
+            integrity = g.text
+        }
         val endMs = System.currentTimeMillis()
 
-        val line = if (result.ok) "✔ 成功: $current"
+        val line = if (result.ok) "✔ 成功: $current${if (integrity.isNotBlank()) "（$integrity）" else ""}"
         else "✘ 失败: $current — ${result.reason}"
         var deleted = false
+        var keptReason = ""
         val chain = mutableListOf<String>()
         if (result.ok) {
             ok.incrementAndGet()
             // 递归解内层嵌套压缩包（多格式多层，最多 maxDepth 层），收集逐层格式链
             nestedExtract(dest, passwords, delSource, 0, chain)
-            // 扁平化：提升最内层内容到包名目录根，删除全部中间层文件夹壳（不删内容）
+            // 扁平化（安全版）：只塌"单链壳目录"，多文件夹结构原样保留
             flattenDest(dest)
-            if (delSource) { deleteArchive(a); deleted = true }
+            if (delSource) {
+                if (complete) {
+                    deleteArchive(a); deleted = true
+                } else {
+                    // 解压不完整：宁可留着原包，也绝不删
+                    keptReason = "已保留原包（解压不完整：$integrity）"
+                }
+            }
         } else fail.incrementAndGet()
         val d = done.incrementAndGet()
         ExtractService.shareOk = ok.get()
@@ -254,9 +274,10 @@ class ExtractService : Service() {
         val totalPct = if (total > 0) (d * 100 / total).coerceIn(0, 100) else 100
         val outSize = if (result.ok) dirSize(dest) else 0L
         updateNotification("第 $d/$total 个完成 · 成功${ok.get()}/失败${fail.get()}", totalPct, 100, current)
-        broadcast(total, d, ok.get(), fail.get(), line, current, false)
+        broadcast(total, d, ok.get(), fail.get(), if (keptReason.isBlank()) line else "$line\n   ⚠ $keptReason", current, false)
         return PkgLog(current, origSize, startMs, endMs, attempt, result.ok,
-                      result.reason ?: "", outSize, deleted, chain.toList())
+                      result.reason ?: "", outSize, deleted, chain.toList(),
+                      if (keptReason.isBlank()) integrity else "$integrity；$keptReason")
     }
 
     /** 递归解压嵌套层：扫描 dir 内所有压缩文件(按内容 magic 识别)，逐层解到唯一子目录，最多 maxDepth 层 */
@@ -274,34 +295,117 @@ class ExtractService : Service() {
             d.mkdirs()
             val r = tryExtract(a, d, passwords, fmt)
             if (r.ok) {
-                // 中间层压缩包：内容已提取，无论删源开关都删除（只留最外层包名目录+内容）
-                deleteArchive(a)
+                // 中间层压缩包：内容已提取才删；不完整则保留，绝不丢
+                val g = verifyFirstLayer(a, d)
+                if (g.ok) {
+                    deleteArchive(a)
+                } else {
+                    chain.add("⚠第${depth + 1}层不完整（${g.text}），该层包已保留")
+                }
                 nestedExtract(d, passwords, delSource, depth + 1, chain)
             }
         }
     }
 
     /**
-     * 解压扁平化：把解压出的所有文件（任意深度）提升到包名目录根，
-     * 删除全部中间层文件夹壳（含 src 等），同名内容去重保留先到者，不删内容。
+     * 扁平化（安全版）：只"塌掉单链壳目录"。
+     *
+     * 旧实现会把所有文件摊到根、再递归删掉所有目录 —— 顶层若有 one/two/three 多个文件夹，
+     * 内容会被摊平且同名文件被直接 delete()，属于**丢数据**。新规则：
+     *   1. 从包名目录开始逐层下钻，只有"该目录里恰好只有 1 个子项、且是目录"才算壳；
+     *   2. 一旦遇到 ≥2 个子项（用户真实目录结构）立即停止，**结构原样保留**；
+     *   3. 上提重名时加 -1/-2 后缀，绝不覆盖、绝不删除；
+     *   4. 只有"彻底空了"的壳目录才删，非空一律保留。
      */
     private fun flattenDest(dest: File) {
         if (!dest.isDirectory) return
-        val files = mutableListOf<File>()
-        fun collect(f: File) {
-            if (f.isDirectory) f.listFiles()?.forEach { collect(it) }
-            else if (f.parentFile != dest) files.add(f)
+        try {
+            val shells = mutableListOf<File>()
+            var cur = dest
+            while (true) {
+                val kids = cur.listFiles() ?: return
+                if (kids.size != 1) break          // 分叉 / 多文件 → 保留结构
+                val only = kids[0]
+                if (!only.isDirectory) break        // 单文件，无需塌
+                shells.add(only)
+                cur = only
+            }
+            if (shells.isEmpty()) return
+
+            cur.listFiles()?.forEach { f ->
+                var target = File(dest, f.name)
+                var n = 1
+                while (target.exists()) {
+                    val base = f.nameWithoutExtension
+                    val ext = f.extension
+                    target = File(dest, if (ext.isEmpty()) "$base-$n" else "$base-$n.$ext")
+                    n++
+                }
+                if (!f.renameTo(target)) {
+                    try { f.copyTo(target, overwrite = false) } catch (_: Exception) {}
+                }
+            }
+            // 自底向上，只删已经空了的壳
+            for (shell in shells.asReversed()) {
+                if (shell.listFiles()?.isEmpty() == true) shell.delete()
+            }
+            android.util.Log.d("XTR", "flatten: 塌掉 ${shells.size} 层单链壳，其余结构保留")
+        } catch (e: Exception) {
+            // 扁平化失败不影响解压结果：宁可少一层"扁平"，也不能丢内容
+            android.util.Log.w("XTR", "flatten skipped: ${e.message}")
         }
-        dest.listFiles()?.forEach { collect(it) }
-        for (f in files) {
-            val target = File(dest, f.name)
-            if (target.exists()) {
-                f.delete()
-            } else {
-                try { f.renameTo(target) } catch (_: Exception) { f.delete() }
+    }
+
+    /** 目录快照：文件数与总字节 */
+    private data class Snap(val files: Int, val bytes: Long)
+
+    private fun snapshot(d: File): Snap {
+        var files = 0; var bytes = 0L
+        fun walk(f: File) {
+            if (f.isDirectory) f.listFiles()?.forEach { walk(it) }
+            else { files++; bytes += f.length() }
+        }
+        walk(d)
+        return Snap(files, bytes)
+    }
+
+    private data class Guard(val ok: Boolean, val text: String)
+
+    /**
+     * 完整性校验：拿"包内声明的条目数/解压后总字节"对照"实际解出"，偏差过大即判不完整。
+     * 流式格式（gz/lz4/bz2/tar）无法预估，只要求"至少解出内容"。
+     */
+    private fun verifyFirstLayer(a: File, dest: File): Guard {
+        val got = snapshot(dest)
+        if (got.files <= 0) return Guard(false, "未解出任何文件")
+        val meta = try { com.example.extractor.engine.ArchiveProbe.probe(a) } catch (_: Exception) { null }
+            ?: return Guard(true, "已解出 ${got.files} 个文件（该格式无法预估大小）")
+        if (meta.files <= 0) return Guard(true, "已解出 ${got.files} 个文件（无可比对元数据）")
+
+        val missFile = meta.files - got.files
+        if (missFile > 0) return Guard(false, "应 ${meta.files} 个文件，实际 ${got.files} 个，缺 $missFile 个")
+
+        if (meta.totalBytes > 0) {
+            val diff = meta.totalBytes - got.bytes
+            val pct = diff * 100.0 / meta.totalBytes
+            if (pct > 2.0) {
+                return Guard(false, "大小偏差 ${"%.1f".format(pct)}%（应 ${fmtSize(meta.totalBytes)}，实 ${fmtSize(got.bytes)}）")
             }
         }
-        dest.listFiles()?.filter { it.isDirectory }?.forEach { it.deleteRecursively() }
+        return Guard(true, "已解出 ${got.files} 个文件，与包头一致")
+    }
+
+    /** 解压目标目录：已存在且非空则改用 name-1/name-2，避免与旧内容混在一起（A2） */
+    private fun uniqueDestDir(file: File): File {
+        val base = destDirFor(file)
+        if (!base.exists()) return base
+        if (base.isDirectory && (base.listFiles()?.isEmpty() != false)) return base
+        var i = 1
+        while (true) {
+            val cand = File(base.parentFile, "${base.name}-$i")
+            if (!cand.exists()) return cand
+            i++
+        }
     }
 
     /** 嵌套层的格式名（detectFormat 将 gz/tar 都归为 TAR，这里用扩展名区分） */
@@ -431,6 +535,7 @@ class ExtractService : Service() {
             sb.appendLine("    解压尝试：${p.attempts} 次")
             sb.appendLine("    结果：${if (p.ok) "成功" else "失败 — ${p.reason}"}")
             sb.appendLine("    解压产物：${p.outSize} 字节 (${fmtSize(p.outSize)})")
+            if (p.integrity.isNotBlank()) sb.appendLine("    完整性校验：${p.integrity}")
             sb.appendLine("    大小对比：原 ${fmtSize(p.size)} → 产物 ${fmtSize(p.outSize)}")
             sb.appendLine("    原包处理：$delText")
             sb.appendLine("    空间净变化：$netText")

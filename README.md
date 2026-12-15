@@ -8,10 +8,12 @@
 [![License: Non-Commercial](https://img.shields.io/badge/License-Non--Commercial-red)](#%E5%8D%8F%E8%AE%AE--license)
 [![Platform: Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?logo=windows&logoColor=white)](./windows)
 [![Platform: Android](https://img.shields.io/badge/Android-14%20--%2017-3DDC84?logo=android&logoColor=white)](./android)
-[![Languages](https://img.shields.io/badge/i18n-%E4%B8%AD%E6%96%87%20%2F%20English-6200EE)]()
+[![Languages](https://img.shields.io/badge/i18n-%E4%B8%AD%E6%96%87%20%2F%20English%20%2F%20%E7%B9%81%E4%B8%AD%20%2F%20%E6%97%A5%E6%9C%AC%E8%AA%9E-6200EE)]()
 
 </div>
 
+> 🌐 语言 / Languages：[简体中文](README.md) · [English](README_EN.md) · [繁體中文](README_zh-TW.md) · [日本語](README_ja.md)
+>
 > ⚠️ **本软件仅供个人学习与非商业用途 / For personal & non-commercial use only.**
 > 严禁出售、付费分发或用于商业代解压服务。完整条款见 [`LICENSE`](./LICENSE)。
 > It only wraps the CLIs of **7-Zip / LZ4 / WinRAR** and contains none of their proprietary source.
@@ -26,7 +28,7 @@
 |---|---|---|
 | 🖥️ **Windows 电脑**（最省事） | [**doArchive-Windows-portable.zip**](../../releases/latest/download/doArchive-Windows-portable.zip) | 免安装整包：解压即用，已含 7-Zip / lz4 |
 | 🖥️ Windows（只要单文件） | [**doArchive.exe**](../../releases/latest/download/doArchive.exe) | 单可执行文件，放在任意目录运行 |
-| 📱 **安卓手机**（Android 14–17） | [**doArchive-Android-v1.4.8.apk**](../../releases/latest/download/doArchive-Android-v1.4.8.apk) | 安装包，允许"未知来源"后直接安装 |
+| 📱 **安卓手机**（Android 14–17） | [**doArchive-Android-v1.5.0.apk**](../../releases/latest/download/doArchive-Android-v1.5.0.apk) | 安装包，允许"未知来源"后直接安装 |
 
 - Windows 装好后：解压整包 → 双击 `解压.bat` / `压缩.bat`，或直接运行 `doArchive.exe`；也可把压缩包**拖到 bat 上**。
 - 安卓装好后：首次运行授予"文件"权限；**升级请覆盖安装**，密码与设置会保留。
@@ -67,7 +69,7 @@
 - **三种形态任选**：绿色 `.exe`（免装 Python）、`.bat + .py`（可读源码）、`.ps1`（PowerShell）
 - 自带绿色版 **7-Zip** 与 **lz4**，多数机器解压即用、零配置
 
-### 📱 Android 端（v1.4.8，见 `android/`）
+### 📱 Android 端（v1.5.0，见 `android/`）
 - 批量解压 / 压缩、加密 zip(AES-256)/7z、分卷、套娃、密码本（加密本 / 解密本）
 - 12 种主题全页面联动（含夜间黑、护眼、自定义背景 / 字体色）
 - 工作调度低 / 中 / 高 / 自动 / 自定义并发
@@ -89,7 +91,7 @@
 > [`docs/WINDOWS_使用教程.md`](./docs/WINDOWS_使用教程.md)（含图解 / with screenshots）。
 
 ### Android
-1. 把 [`android/do压缩包_v1.4.8.apk`](./android/do压缩包_v1.4.8.apk) 传到手机，允许"安装未知来源应用"后安装；
+1. 把 [`android/do压缩包_v1.5.0.apk`](./android/do压缩包_v1.5.0.apk) 传到手机，允许"安装未知来源应用"后安装；
 2. 覆盖安装会保留已保存的密码与设置，无需重输。
 3. 图文步骤、Android 14–17 权限说明见 [`docs/ANDROID_使用教程.md`](./docs/ANDROID_使用教程.md)。
 
@@ -108,7 +110,7 @@ V5/
 │  ├─ do.ps1                    PowerShell 版
 │  └─ tools/                     自带绿色 7-Zip 与 lz4
 ├─ android/                     Android 端
-│  ├─ do压缩包_v1.4.8.apk         安装包
+│  ├─ do压缩包_v1.5.0.apk         安装包
 │  └─ source/                   可编译的 Android Studio 工程源码
 ├─ docs/                        图文教程 / 构筑环境 / 实测报告 / 第三方下载
 └─ assets/                      README 用图
@@ -164,3 +166,5 @@ V5/
 
 ## ⚖️ 协议 / License
 非商业开源，详见 [`LICENSE`](./LICENSE)。**禁止商用**；操作不可逆文件前请自行备份，作者不承担数据损失责任。
+
+

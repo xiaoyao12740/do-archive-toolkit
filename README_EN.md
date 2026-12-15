@@ -32,7 +32,7 @@
 - **Three flavors** — portable `.exe` (no Python needed), `.bat + .py` (readable source), `.ps1`
 - Portable **7-Zip** and **lz4** bundled — usually zero configuration
 
-### 📱 Android (`android/`, v1.4.8)
+### 📱 Android (`android/`, v1.5.0)
 - Batch extract/compress, AES-256 zip & 7z, split volumes, nested archives, dual password books
 - 12 themes applied across every page (night/eye-care/custom background & font color)
 - Schedulers low / medium / high / auto / custom concurrency
@@ -53,7 +53,7 @@ Full walkthrough (with screenshots), build-from-source, and a Windows-VM test re
 [`docs/WINDOWS_Guide_EN.md`](./docs/WINDOWS_Guide_EN.md).
 
 ### Android
-1. Copy [`android/do压缩包_v1.4.8.apk`](./android/do压缩包_v1.4.8.apk) to your phone and allow "install unknown apps".
+1. Copy [`android/do压缩包_v1.5.0.apk`](./android/do压缩包_v1.5.0.apk) to your phone and allow "install unknown apps".
 2. Updating over an existing install keeps saved passwords and settings.
 3. Steps and Android 14–17 permission notes: [`docs/ANDROID_Guide_EN.md`](./docs/ANDROID_Guide_EN.md).
 
@@ -65,7 +65,7 @@ V5/
 ├─ README.md / README_EN.md     bilingual overview
 ├─ LICENSE                      non-commercial license (read this)
 ├─ windows/                     do压缩包.exe · do_extract.py · 解压.bat · 压缩.bat · do.ps1 · tools/
-├─ android/                     do压缩包_v1.4.8.apk · source/ (buildable Android Studio project)
+├─ android/                     do压缩包_v1.5.0.apk · source/ (buildable Android Studio project)
 ├─ docs/                        guides / build env / test report / third-party links
 └─ assets/                      images for the README
 ```
@@ -109,3 +109,5 @@ For **non-commercial** open-source collaboration or learning exchange, email
 ## ⚠️ License
 Non-commercial open source — see [`LICENSE`](./LICENSE). **Commercial use is forbidden.**
 Back up irreplaceable files before destructive operations; the author is not liable for data loss.
+
+

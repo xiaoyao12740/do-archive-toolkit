@@ -43,7 +43,7 @@ object CompressEngine {
                 (spec.format == CFormat.GZ || spec.format == CFormat.LZ4 || spec.format == CFormat.BZIP2)) {
                 eff = LayerSpec(CFormat.ZIP, spec.encrypted)
             }
-            val out = File(destDir, "${base}_L$layer.${extFor(eff.format)}")
+            val out = uniqueOut(destDir, "${base}_L$layer.${extFor(eff.format)}")
             // 加密层密码：从密码本按索引轮换取
             val pwd = if (eff.encrypted) {
                 if (passwords.isEmpty()) return CResult(false, "第 $layer 层要加密，但密码本为空")
@@ -55,25 +55,110 @@ object CompressEngine {
             current = out
             onProgress?.invoke((layer * 100 / total).coerceIn(1, 100))
         }
+        // 最外层产物必须真实存在且非空，否则绝不动源文件
+        if (!current.isFile || current.length() <= 0L) {
+            return CResult(false, "最外层产物生成失败，已保留源文件")
+        }
         // 删除中间构造层（只留最外层堆叠包）；源文件/夹按开关删除
         intermediates.forEach { deleteRecursive(it) }
         if (deleteSource) deleteRecursive(source)
         return CResult(true, outFile = current)
     }
 
+    /** 原子写入（A1）：先写 .tmp，校验非空后才改名到目标；失败/取消即清理，绝不留半包 */
     private fun compressOne(src: File, out: File, spec: LayerSpec, pwd: String?): CResult {
         // 流式格式(gz/lz4/bz2)只能压单个文件
         if ((spec.format == CFormat.GZ || spec.format == CFormat.LZ4 || spec.format == CFormat.BZIP2) && src.isDirectory) {
             return CResult(false, "${spec.format} 只能压单个文件，文件夹请先选 zip/tar/7z 层")
         }
-        return when (spec.format) {
-            CFormat.ZIP -> if (pwd != null) compressZipEncrypted(src, out, pwd) else compressZipPlain(src, out)
-            CFormat.SEVENZ -> compress7z(src, out)
-            CFormat.TAR -> compressTar(src, out)
-            CFormat.GZ -> compressStream(src, out, CFormat.GZ)
-            CFormat.LZ4 -> compressStream(src, out, CFormat.LZ4)
-            CFormat.BZIP2 -> compressStream(src, out, CFormat.BZIP2)
+        val tmp = File(out.parentFile, out.name + ".tmp")
+        try { if (tmp.exists()) tmp.delete() } catch (_: Exception) {}
+        val r = when (spec.format) {
+            CFormat.ZIP -> if (pwd != null) compressZipEncrypted(src, tmp, pwd) else compressZipPlain(src, tmp)
+            CFormat.SEVENZ -> compress7z(src, tmp)
+            CFormat.TAR -> compressTar(src, tmp)
+            CFormat.GZ -> compressStream(src, tmp, CFormat.GZ)
+            CFormat.LZ4 -> compressStream(src, tmp, CFormat.LZ4)
+            CFormat.BZIP2 -> compressStream(src, tmp, CFormat.BZIP2)
         }
+        if (!r.ok) {
+            try { tmp.delete() } catch (_: Exception) {}
+            return r
+        }
+        // 空产物视为失败，不提交
+        if (!tmp.isFile || tmp.length() <= 0L) {
+            try { tmp.delete() } catch (_: Exception) {}
+            return CResult(false, "${spec.format.name.lowercase()} 产物为空，已丢弃临时文件")
+        }
+        // 提交：改名；跨文件系统失败则复制后删临时
+        if (!tmp.renameTo(out)) {
+            try {
+                tmp.copyTo(out, overwrite = true)
+                tmp.delete()
+            } catch (e: Exception) {
+                try { tmp.delete() } catch (_: Exception) {}
+                return CResult(false, "无法写入目标：${e.message}")
+            }
+        }
+        return CResult(true, outFile = out)
+    }
+
+    /** A2：同名不覆盖，自动加 -1/-2 */
+    private fun uniqueOut(dir: File, name: String): File {
+        var f = File(dir, name)
+        var n = 1
+        val base = name.substringBeforeLast('.', name)
+        val ext = if (name.contains('.')) name.substringAfterLast('.') else ""
+        while (f.exists()) {
+            f = File(dir, if (ext.isEmpty()) "$base-$n" else "$base-$n.$ext")
+            n++
+        }
+        return f
+    }
+
+    /**
+     * 把"一组顶层项目"无密码打进一个包（不解码时多套一层目录）。
+     * 用途：批量去密码时重打包——items 是解压目录的直接子项，各按自己的名字落在包根。
+     * 同样遵守原子写入：写 .tmp → 校验非空 → 改名。
+     */
+    fun compressPlainItems(items: List<File>, out: File, fmt: CFormat): CResult {
+        if (items.isEmpty()) return CResult(false, "没有可打包的内容")
+        if (fmt != CFormat.ZIP && fmt != CFormat.SEVENZ && fmt != CFormat.TAR) {
+            return CResult(false, "${fmt.name.lowercase()} 不支持整目录重打包，请用 zip/7z/tar")
+        }
+        val tmp = File(out.parentFile, out.name + ".tmp")
+        try { if (tmp.exists()) tmp.delete() } catch (_: Exception) {}
+        try {
+            when (fmt) {
+                CFormat.ZIP -> ZipArchiveOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { z ->
+                    items.forEach { addToZip(z, it, "") }
+                }
+                CFormat.SEVENZ -> SevenZOutputFile(tmp).use { z ->
+                    items.forEach { addTo7z(z, it, "") }
+                }
+                CFormat.TAR -> TarArchiveOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { t ->
+                    items.forEach { addToTar(t, it, "") }
+                }
+                else -> return CResult(false, "不支持的格式")
+            }
+        } catch (e: Exception) {
+            try { tmp.delete() } catch (_: Exception) {}
+            return CResult(false, "重打包失败：${e.message}")
+        }
+        if (!tmp.isFile || tmp.length() <= 0L) {
+            try { tmp.delete() } catch (_: Exception) {}
+            return CResult(false, "重打包产物为空，已丢弃临时文件")
+        }
+        if (!tmp.renameTo(out)) {
+            try {
+                tmp.copyTo(out, overwrite = true)
+                tmp.delete()
+            } catch (e: Exception) {
+                try { tmp.delete() } catch (_: Exception) {}
+                return CResult(false, "无法写入目标：${e.message}")
+            }
+        }
+        return CResult(true, outFile = out)
     }
 
     /** 加密 zip：zip4j AES-256 */
@@ -90,8 +175,7 @@ object CompressEngine {
     }
 
     /** 无加密 zip（commons-compress） */
-    private fun compressZipPlain(src: File, out: File): CResult {
-        return try {
+    private fun compressZipPlain(src: File, out: File): CResult {        return try {
             ZipArchiveOutputStream(BufferedOutputStream(FileOutputStream(out))).use { z ->
                 addToZip(z, src, "")
             }

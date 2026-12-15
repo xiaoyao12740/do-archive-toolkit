@@ -63,9 +63,26 @@ object ArchiveEngine {
                 Format.SEVENZ -> extractSevenz(file, dest, password, onProgress)
                 else -> Result(false, "无法识别的压缩格式: ${file.name}")
             }
+        } catch (e: OutOfMemoryError) {
+            // A3：极端结构包（如"每字节一个数据块"的测试样本）可能把内存打爆
+            Result(false, "内存不足：该包结构过于极端（疑似膨胀测试样本），建议改用电脑端 7-Zip 解压")
         } catch (e: Exception) {
-            Result(false, e.message ?: e.javaClass.simpleName)
+            Result(false, friendlyError(e, fmt))
         }
+    }
+
+    /** 把底层异常翻译成人能看懂的原因（对标 7-Zip/PeaZip 的错误提示口径） */
+    private fun friendlyError(e: Throwable, fmt: Format): String {
+        val m = (e.message ?: "").lowercase()
+        return when {
+            m.contains("password") || m.contains("passphrase") || m.contains("encrypt") ->
+                "需要密码，或密码不正确"
+            m.contains("crc") || m.contains("checksum") ->
+                "数据校验失败（包已损坏或不完整）"
+            m.contains("no space") || m.contains("enospc") ->
+                "存储空间不足"
+            else -> e.message ?: e.javaClass.simpleName
+        } ?: "解压失败"
     }
 
     /** 每层解压结束后补一次 100，确保包内进度收敛到满 */
@@ -116,7 +133,7 @@ object ArchiveEngine {
             }
         }
         return try {
-            ZipFile(work, Charsets.UTF_8.name()).use { zip ->
+            ZipFile(work, pickZipCharset(work)).use { zip ->
                 val entries = zip.entries.toList()
                 val totalBytes = entries.filter { !it.isDirectory }.sumOf { it.size }
                 var written = 0L; var lastPct = -1
@@ -146,6 +163,24 @@ object ArchiveEngine {
             if (LibArchiveBridge.isAvailable()) extractNative(file, dest, password)
             else Result(false, e.message ?: "zip 解压失败")
         }.also { merged?.delete() }
+    }
+
+    /**
+     * zip 文件名编码探测（对标 The Unarchiver / 7-Zip 的做法）：
+     * 未置 UTF-8 标志的 zip 用的是本机代码页，中文环境下多为 GBK。
+     * 先用 UTF-8 读，出现替换符 U+FFFD 说明解码错了，改用 GBK 重读。
+     */
+    private fun pickZipCharset(f: File): String {
+        return try {
+            ZipFile(f, Charsets.UTF_8.name()).use { z ->
+                val it = z.entries
+                var bad = false
+                while (it.hasMoreElements()) {
+                    if (it.nextElement().name.contains('\uFFFD')) { bad = true; break }
+                }
+                if (bad) "GBK" else Charsets.UTF_8.name()
+            }
+        } catch (_: Exception) { Charsets.UTF_8.name() }
     }
 
     /** 若文件是 .NNN 结尾的 zip 分卷（xxx.zip.001 / xxx.001），按序拼接成完整 zip 临时文件 */

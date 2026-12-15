@@ -1,0 +1,328 @@
+package com.example.extractor.engine
+
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.commons.compress.archivers.zip.ZipFile
+import java.io.File
+import java.util.Locale
+
+/**
+ * 包体检 / 嵌套树 / 解压后大小预估。
+ *
+ * 设计原则：
+ *  - 只读：不修改、不移动用户任何文件；嵌套树在 cacheDir 的临时目录里做，做完清理。
+ *  - 失败即降级：任何一项探测失败都不抛异常，只把该项标记为"未知"，报告照出。
+ *  - 大小预估只为"解压完整性校验"服务，不参与展示口径的精确性承诺（流式格式无法预估）。
+ */
+object ArchiveProbe {
+
+    /** 元数据探测结果；未知项用 -1 / null 表示 */
+    data class Meta(
+        val format: ArchiveEngine.Format,
+        val formatName: String,
+        val entries: Int = -1,        // 条目总数（含目录）
+        val files: Int = -1,          // 文件数（不含目录）
+        val totalBytes: Long = -1L,   // 预期解压总字节
+        val encrypted: Boolean? = null,
+        val encryptKind: String? = null,
+        val split: VolumeInfo? = null,
+        val note: String = ""
+    )
+
+    /** 分卷完整性 */
+    data class VolumeInfo(
+        val first: String,
+        val present: List<String>,
+        val missing: List<String>,
+        val complete: Boolean
+    )
+
+    /** 后缀名与真实格式是否一致（"看不出是压缩包"的核心判断） */
+    data class NameCheck(val ext: String, val mismatch: Boolean, val hint: String)
+
+    // ---------------- 格式名 ----------------
+
+    fun formatName(f: File, fmt: ArchiveEngine.Format): String {
+        val n = f.name.lowercase(Locale.US)
+        return when (fmt) {
+            ArchiveEngine.Format.ZIP -> if (n.endsWith(".jar") || n.endsWith(".apk") || n.endsWith(".docx") || n.endsWith(".xlsx") || n.endsWith(".pptx")) "ZIP 容器（${n.substringAfterLast('.')}）" else "ZIP"
+            ArchiveEngine.Format.RAR -> "RAR"
+            ArchiveEngine.Format.SEVENZ -> "7z"
+            ArchiveEngine.Format.LZ4 -> "LZ4"
+            ArchiveEngine.Format.BZIP2 -> "bzip2"
+            ArchiveEngine.Format.TAR -> when {
+                n.endsWith(".tar.gz") || n.endsWith(".tgz") -> "gzip + tar"
+                n.endsWith(".tar.bz2") || n.endsWith(".tbz2") -> "bzip2 + tar"
+                n.endsWith(".tar.xz") || n.endsWith(".txz") -> "xz + tar"
+                n.endsWith(".gz") -> "gzip"
+                n.endsWith(".xz") -> "xz"
+                n.endsWith(".tar") -> "tar"
+                else -> "tar/gzip"
+            }
+            ArchiveEngine.Format.UNKNOWN -> "未知（不是压缩包，或格式暂不支持）"
+        }
+    }
+
+    // ---------------- 后缀检查 ----------------
+
+    private val knownExt = listOf(
+        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "lz4",
+        "jar", "apk", "docx", "xlsx", "pptx", "001", "z01", "exe"
+    )
+
+    fun checkName(f: File, fmt: ArchiveEngine.Format): NameCheck {
+        val n = f.name.lowercase(Locale.US)
+        val ext = if (n.contains('.')) n.substringAfterLast('.') else ""
+        if (fmt == ArchiveEngine.Format.UNKNOWN) return NameCheck(ext, false, "未识别为压缩包")
+        val realName = formatName(f, fmt)
+        val looksArchive = ext in knownExt || n.contains(".part")
+        if (!looksArchive) {
+            return NameCheck(ext, true, "后缀 .$ext 不是压缩包后缀，但内容真实是 $realName（多数解压软件会因为后缀而拒开）")
+        }
+        // 后缀是压缩包后缀、但和真实格式不符（例如 7z 包被改名成 .zip）：手机上看不出来，最容易卡在这一步
+        val extFmt = when (ext) {
+            "zip" -> ArchiveEngine.Format.ZIP
+            "7z" -> ArchiveEngine.Format.SEVENZ
+            "rar" -> ArchiveEngine.Format.RAR
+            "tar", "gz", "tgz", "bz2", "tbz", "xz", "lz4" -> ArchiveEngine.Format.TAR
+            else -> null
+        }
+        if (extFmt != null && extFmt != fmt) {
+            val good = when (fmt) {
+                ArchiveEngine.Format.ZIP -> "zip"
+                ArchiveEngine.Format.SEVENZ -> "7z"
+                ArchiveEngine.Format.RAR -> "rar"
+                else -> "tar"
+            }
+            return NameCheck(ext, true,
+                "后缀是 .$ext，内容真实是 $realName（改名成 .$good 后多数解压软件能直接打开）")
+        }
+        return NameCheck(ext, false, "后缀与内容一致")
+    }
+
+    // ---------------- 分卷 ----------------
+
+    private val partRe = Regex("""^(.*)\.part(\d+)\.(rar|7z|zip|exe)$""", RegexOption.IGNORE_CASE)
+    private val numRe = Regex("""^(.*)\.(\d{3})$""")
+
+    fun checkVolumes(f: File): VolumeInfo? {
+        val parent = f.parentFile ?: return null
+        val name = f.name
+
+        partRe.find(name)?.let { m ->
+            val base = m.groupValues[1]
+            val re = Regex("""^${Regex.escape(base)}\.part(\d+)\.(rar|7z|zip|exe)$""", RegexOption.IGNORE_CASE)
+            val found = parent.listFiles()?.mapNotNull { it.name }?.mapNotNull { nm ->
+                val idx = re.find(nm)?.groupValues?.get(1)?.toIntOrNull()
+                if (idx == null) null else idx to nm
+            } ?: return null
+            if (found.isEmpty()) return null
+            val max = found.maxOf { it.first }
+            val present = found.map { it.first }.toSet()
+            val missing = (1..max).filter { it !in present }.map { "$base.part$it.${m.groupValues[3]}" }
+            val first = found.filter { it.first == 1 }.map { it.second }.firstOrNull() ?: "$base.part1.${m.groupValues[3]}"
+            return VolumeInfo(first, found.sortedBy { it.first }.map { it.second }, missing, missing.isEmpty())
+        }
+
+        numRe.find(name)?.let { m ->
+            val base = m.groupValues[1]
+            val re = Regex("""^${Regex.escape(base)}\.(\d{3})$""")
+            val found = parent.listFiles()?.mapNotNull { it.name }?.mapNotNull { nm ->
+                val idx = re.find(nm)?.groupValues?.get(1)?.toIntOrNull()
+                if (idx == null) null else idx to nm
+            } ?: return null
+            if (found.isEmpty()) return null
+            val max = found.maxOf { it.first }
+            val present = found.map { it.first }.toSet()
+            val missing = (1..max).filter { it !in present }.map { "$base.${"%03d".format(it)}" }
+            val first = found.filter { it.first == 1 }.map { it.second }.firstOrNull() ?: "$base.001"
+            return VolumeInfo(first, found.sortedBy { it.first }.map { it.second }, missing, missing.isEmpty())
+        }
+        return null
+    }
+
+    // ---------------- 元数据 ----------------
+
+    fun probe(f: File): Meta {
+        if (!f.isFile) return Meta(ArchiveEngine.Format.UNKNOWN, "不是文件")
+        val fmt = ArchiveEngine.detectFormat(f)
+        val fmtName = formatName(f, fmt)
+        val split = checkVolumes(f)
+        return try {
+            when (fmt) {
+                ArchiveEngine.Format.ZIP -> probeZip(f, fmtName, split)
+                ArchiveEngine.Format.SEVENZ -> probe7z(f, fmtName, split)
+                ArchiveEngine.Format.RAR -> Meta(fmt, fmtName, split = split, note = "RAR 条目数需专用库，未预估")
+                else -> Meta(fmt, fmtName, split = split, note = "流式/顺序格式无法预估内部条目")
+            }
+        } catch (e: Exception) {
+            Meta(fmt, fmtName, split = split, note = "探测受限：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun probeZip(f: File, fmtName: String, split: VolumeInfo?): Meta {
+        ZipFile(f, Charsets.UTF_8.name()).use { zip ->
+            var files = 0; var bytes = 0L; var enc = false; var aes = false
+            val it = zip.entries
+            while (it.hasMoreElements()) {
+                val e = it.nextElement()
+                if (e.isDirectory) continue
+                files++
+                if (e.size > 0) bytes += e.size
+                if (e.generalPurposeBit?.usesEncryption() == true) {
+                    enc = true
+                    if (e.method == 99 || hasAesExtra(e.extra)) aes = true
+                }
+            }
+            return Meta(
+                ArchiveEngine.Format.ZIP, fmtName, files + countDirs(zip), files, bytes,
+                if (enc) true else false,
+                if (!enc) "无" else if (aes) "AES（zip4j 可解）" else "ZipCrypto（较弱，多数软件可解）",
+                split, ""
+            )
+        }
+    }
+
+    private fun countDirs(zip: ZipFile): Int {
+        var d = 0
+        val it = zip.entries
+        while (it.hasMoreElements()) if (it.nextElement().isDirectory) d++
+        return d
+    }
+
+    /** AES 条目在 extra field 里带 0x9901 头 */
+    private fun hasAesExtra(extra: ByteArray?): Boolean {
+        if (extra == null || extra.size < 4) return false
+        var i = 0
+        while (i + 4 <= extra.size) {
+            val id = (extra[i].toInt() and 0xFF) or ((extra[i + 1].toInt() and 0xFF) shl 8)
+            val len = (extra[i + 2].toInt() and 0xFF) or ((extra[i + 3].toInt() and 0xFF) shl 8)
+            if (id == 0x9901) return true
+            i += 4 + len
+        }
+        return false
+    }
+
+    private fun probe7z(f: File, fmtName: String, split: VolumeInfo?): Meta {
+        return try {
+            SevenZFile(f).use { z ->
+                var files = 0; var bytes = 0L
+                var e = z.nextEntry
+                while (e != null) {
+                    if (!e.isDirectory) { files++; if (e.size > 0) bytes += e.size }
+                    e = z.nextEntry
+                }
+                Meta(ArchiveEngine.Format.SEVENZ, fmtName, files, files, bytes,
+                    encrypted = false, encryptKind = "无（头部未加密）", split = split)
+            }
+        } catch (e: Exception) {
+            // 头部加密的 7z 直接读会抛异常 —— 这本身就是"加密"的证据
+            Meta(ArchiveEngine.Format.SEVENZ, fmtName,
+                encrypted = true, encryptKind = "7z AES-256（含文件名加密，需密码）", split = split,
+                note = "头部已加密，条目数无法预估")
+        }
+    }
+
+    // ---------------- 嵌套树（真解到临时目录，逐层记录） ----------------
+
+    data class TreeLayer(val depth: Int, val name: String, val format: String, val ok: Boolean, val reason: String)
+
+    /** 逐层钻取，返回每层信息；tempRoot 必须由调用方提供（cacheDir 下），函数内部清理 */
+    fun probeTree(first: File, tempRoot: File, maxDepth: Int = 8): List<TreeLayer> {
+        val out = mutableListOf<TreeLayer>()
+        var cur: File = first
+        var depth = 0
+        var dir = tempRoot
+        while (depth < maxDepth) {
+            val fmt = ArchiveEngine.detectFormat(cur)
+            if (fmt == ArchiveEngine.Format.UNKNOWN) break
+            dir = File(tempRoot, "L$depth")
+            dir.mkdirs()
+            val r = ArchiveEngine.extract(cur, dir, null)
+            out.add(TreeLayer(depth, cur.name, formatName(cur, fmt), r.ok,
+                if (r.ok) "" else (r.reason.ifBlank { "需要密码或格式不支持" })))
+            if (!r.ok) break
+            val next = findInnerArchive(dir)
+            if (next == null) break
+            cur = next
+            depth++
+        }
+        return out
+    }
+
+    /** 在解出的目录里找"唯一一个"内层压缩包（多个则不猜，停止钻取） */
+    private fun findInnerArchive(dir: File): File? {
+        val list = mutableListOf<File>()
+        fun walk(f: File) {
+            f.listFiles()?.forEach { if (it.isDirectory) walk(it) else list.add(it) }
+        }
+        walk(dir)
+        val archives = list.filter { ArchiveEngine.detectFormat(it) != ArchiveEngine.Format.UNKNOWN }
+        return if (archives.size == 1) archives[0] else null
+    }
+
+    // ---------------- 报告 ----------------
+
+    fun report(f: File, tempRoot: File = File(System.getProperty("java.io.tmpdir") ?: "/tmp")): String {
+        val sb = StringBuilder()
+        val meta = probe(f)
+        val nameChk = checkName(f, meta.format)
+        sb.appendLine("📋 包体检报告")
+        sb.appendLine("文件：${f.name}")
+        sb.appendLine("大小：${fmtSize(f.length())}（${f.length()} 字节）")
+        sb.appendLine("真实格式：${meta.formatName}")
+        if (nameChk.mismatch) sb.appendLine("后缀提醒：${nameChk.hint}")
+        meta.split?.let { v ->
+            if (v.complete) sb.appendLine("分卷：共 ${v.present.size} 片，完整 ✔")
+            else sb.appendLine("分卷：缺 ${v.missing.size} 片 ← 这就是打不开的原因\n        缺：${v.missing.take(5).joinToString("、")}${if (v.missing.size > 5) " …" else ""}")
+        }
+        meta.encrypted?.let {
+            sb.appendLine("加密：${if (it) meta.encryptKind ?: "是" else "否"}")
+        }
+        if (meta.files >= 0) sb.appendLine("条目：${meta.files} 个文件" + (if (meta.totalBytes >= 0) "，解压后约 ${fmtSize(meta.totalBytes)}" else ""))
+        if (meta.note.isNotBlank()) sb.appendLine("备注：${meta.note}")
+
+        // 膨胀包识别（Evihcra 那类"标准格式但故意变大"的样本）
+        if (meta.totalBytes > 0 && f.length() > 0) {
+            val ratio = f.length() * 100.0 / meta.totalBytes
+            if (ratio > 200) {
+                sb.appendLine("异常：包体是原始内容的 ${"%.0f".format(ratio)}%，属于「膨胀包」（教学/测试样本），可解但会很慢")
+            }
+        }
+
+        sb.appendLine()
+        sb.appendLine("建议：${advice(meta, nameChk)}")
+
+        // 嵌套树
+        val tree = try { probeTree(f, tempRoot) } catch (_: Exception) { emptyList() }
+        if (tree.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("嵌套结构（共 ${tree.size} 层）：")
+            tree.forEach { l ->
+                val indent = "  ".repeat(l.depth + 1)
+                if (l.ok) sb.appendLine("$indent└─ ${l.name}  [${l.format}]")
+                else sb.appendLine("$indent└─ ${l.name}  [${l.format}]  ✘ 断在第 ${l.depth + 1} 层：${l.reason}")
+            }
+            if (tree.all { it.ok }) sb.appendLine("  ✔ 可一路解到最内层内容")
+        }
+        try { tempRoot.deleteRecursively() } catch (_: Exception) {}
+        return sb.toString()
+    }
+
+    private fun advice(m: Meta, n: NameCheck): String = when {
+        m.format == ArchiveEngine.Format.UNKNOWN -> "不是压缩包，或者格式目前不支持（如 brotli/.br、zstd）"
+        m.split != null && !m.split.complete -> "补齐缺失分卷后重试；只解第一片（${m.split.first}）"
+        n.mismatch -> "直接拖进本工具解压即可；其它软件可能需要先改回正确后缀"
+        m.encrypted == true -> "需要密码；先把候选密码加入「解密本」，会自动逐个尝试"
+        else -> "可直接解压"
+    }
+
+    private fun fmtSize(n: Long): String {
+        if (n < 0) return "未知"
+        if (n < 1024) return "${n}B"
+        val kb = n / 1024.0
+        if (kb < 1024) return String.format(Locale.US, "%.1fKB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024) return String.format(Locale.US, "%.2fMB", mb)
+        return String.format(Locale.US, "%.2fGB", mb / 1024)
+    }
+}

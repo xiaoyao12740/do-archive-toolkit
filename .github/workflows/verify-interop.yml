@@ -1,0 +1,55 @@
+name: Verify Interop
+
+# 互通验证：自家产出的 zip / 7z / tar，必须能被 7-Zip 与 Python 标准库独立打开，
+# 且文件内容哈希完全一致。任何一项不一致，流水线直接红——这样的包不许发。
+#
+# Why: 一个压缩工具最丢人的事，是自己的包别人打不开。
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  interop:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Locate 7-Zip
+        shell: pwsh
+        run: |
+          $paths = @("C:\Program Files\7-Zip\7z.exe", "C:\Program Files (x86)\7-Zip\7z.exe")
+          $found = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            choco install 7zip -y --no-progress
+            $found = "C:\Program Files\7-Zip\7z.exe"
+          }
+          Write-Host "7-Zip: $found"
+          & $found | Select-Object -First 2
+
+      - name: Run interop verification
+        working-directory: windows
+        run: python verify_interop.py
+
+      - name: Smoke test CLI contract
+        shell: pwsh
+        working-directory: windows
+        run: |
+          # 退出码语义是给脚本/AI 用的契约，必须在 CI 里守住
+          python do_extract.py --version
+          python do_extract.py inspect . 2>&1 | Out-Host
+          python do_extract.py x "C:\definitely-not-exists.zip"
+          if ($LASTEXITCODE -ne 2) {
+            Write-Error "路径不存在时应返回退出码 2，实际 $LASTEXITCODE"
+            exit 1
+          }
+          Write-Host "退出码契约 OK"
