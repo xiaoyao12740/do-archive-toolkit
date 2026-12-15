@@ -374,3 +374,70 @@ keyPassword=<已按 Properties 规则转义>
 6. Android CI、LZ4 等 LICENSE/NOTICE、README Source-available 措辞、SHA256SUMS 自动生成：待办。
 
 ---
+
+---
+
+# 第四轮：Android 16 真机验证（AES ZIP 密码框五用例）
+
+- 设备：realme RMX5200，Android 16（SDK 36），1080×2352，density 480
+- 应用：v5.2.0 Release（含第三轮改动），覆盖安装
+- 样本：`/sdcard/Download/sec_test/enc.zip`（AES-256，密码 `1`）、`normal.zip`（16 文件，无加密）
+- 全程无崩溃、无 `ForegroundServiceStartNotAllowed`，进程正常驻留
+
+## 一、五个用例结果（全部 PASS）
+
+| 用例 | 结论 | 证据 |
+| --- | --- | --- |
+| ① 正常 AES ZIP：弹框 → 正确密码 → 解压成功 | **PASS** | 弹窗标题「🔒 此压缩包已加密」、正文「「enc.zip」需要密码才能解压…」，输入框遮蔽显示；提交后进度区 `完成：成功 1 / 失败 0（总进度 100%）`，日志 `✔ 成功: enc.zip（已解出 1 个文件，与包头一致）`，产物 `sec_test/enc/note.txt` 内容 `secret content` |
+| ② 错误密码：提示失败并允许重输 | **PASS** | 输入 `wrongpwd` 提交后弹窗重新出现（未启动解压、未产生目录），主界面日志区出现「密码不正确，请重新输入（尚未开始解压，未写入任何文件）」，输入框带 `密码不正确` 错误提示 |
+| ③ 取消输入：不执行解压、无残留 | **PASS** | 点「取消」后日志「已取消解压（未创建任何文件）」；`ls sec_test` 仅 `enc.zip`、`normal.zip`；`test -d sec_test/enc` → 不存在 |
+| ④ 未加密 ZIP：不弹框、原流程正常 | **PASS** | 选中 `normal.zip` 点开始解压，`uiautomator` 全量文本中无「此压缩包已加密」，进度 `完成：成功 1 / 失败 0` |
+| ⑤ 产物文件名/目录结构/内容正确 | **PASS** | 真机 `two/file1.txt` = `two-1`（源包为 `'two-1\r\n'`）；`three/file2.txt` = `three-2`（源包 `'three-2\r\n'`）；文件数 16 = 源包 16 个文件条目；目录 4 个（`normal/` 及 `one` `three` `two`） |
+
+## 二、Android 16 兼容性观察
+
+| 观察点 | 结果 |
+| --- | --- |
+| 主界面渲染 | 正常，无 edge-to-edge 穿模，状态栏/导航栏与主题一致 |
+| `MANAGE_EXTERNAL_STORAGE` 授权 | 已授予（`appops get` → `allow`），跳转设置页正常 |
+| 内置浏览（PathPickerActivity） | 正常，可在 `/storage/emulated/0` 根目录逐级进入 `Download/sec_test` |
+| 系统文件选择器（SAF 分支） | 正常，可作为另一条入口选择文件 |
+| 加密 ZIP 检测 | 正常识别 AES（`isEncryptedZip` 走 java.util.zip 的 bit0 判断） |
+| zip4j 解出路径 | 正常，AES 条目逐条解出并做 MAC 校验 |
+| 前台服务 | 解压全程无 `ForegroundServiceStartNotAllowed`，`dataSync` 类型声明有效 |
+| 运行期异常 | `logcat` 最近 800 行无 FATAL / AndroidRuntime / 本应用 E 级日志 |
+
+## 三、与 Android 11 设备（R11s）的对照
+
+| 项 | Android 11（R11s） | Android 16（RMX5200） |
+| --- | --- | --- |
+| 恶意 TAR / GZIP 拒绝 | PASS | 未复测（本轮聚焦 AES 用例） |
+| AES ZIP 密码框 | 未测（当时无输入入口） | **PASS（五用例）** |
+| 内置浏览 | PASS | PASS |
+| 界面与主题 | PASS | PASS |
+| 备份规则 / D2D 迁移 | **NOT TESTED** | **NOT TESTED** |
+
+说明：Android 11 的机器（R11s）结果是历史记录；本轮 R11s 未连接，两机结果不互相替代。
+
+## 四、过程中遇到的两个非缺陷现象
+
+1. **菜单点击落点偏移**：同一界面在多次截图之间，`adb input tap` 的落点与截图坐标存在 30～160 px 偏移（系统渲染与截图时序差），导致两次误入 `Documents`、`realme 互传`。改用 `uiautomator dump` 取实时 `bounds` 后点击准确。这不是应用缺陷。
+2. **首次误判"内置浏览变成了系统选择器"**：实际是点了「选择方式」菜单的第 1/2 项（系统单文件/目录选择）。第 3 项「用内置浏览选择」进入的确实是应用自带的 PathPickerActivity，功能正常。
+
+## 五、一个使用行为记录
+
+设备上「解压成功后删除原压缩包」处于开启状态，因此 `enc.zip` 第一次解压成功后被自动删除。复测取消用例前已重新推送该样本。这属既有设置项行为，符合"仅在产出条目数与包头一致时执行"的文案。
+
+## 六、仍未完成（不标 PASS）
+
+1. junrar 恶意 RAR 样本与真机验证：NOT TESTED。
+2. Android 备份规则系统级验证（`bmgr` / 迁移）：NOT TESTED。
+3. Android 12+ D2D 设备迁移行为：NOT TESTED（本轮设备为 Android 16，但未做迁移实测）。
+4. 签名口令轮换与指纹/覆盖安装复验：BLOCKED（等用户终端输入）。
+5. P2 六项（Android CI、TAR 测试入 CI、LZ4 等 LICENSE/NOTICE、README 措辞、SHA256SUMS 自动生成）：待办。
+
+## 七、截图证据
+
+`D:\_do_test\rmx\` 下：`a1.png`（主界面）、`c1.png`（密码弹窗）、`a5~b3`（选择器与内置浏览路径）、`c4.png`（取消后状态）、`c5.png`（未加密包解压结果）。
+
+---
