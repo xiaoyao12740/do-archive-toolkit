@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>do压缩包 · 网页版（7z/rar 真解，不上传）</title>
+<meta name="description" content="把 zip / 7z / rar / tar / gz 拖进浏览器直接解开。7-Zip 引擎跑在本地 WebAssembly 里，文件不出你电脑。">
+<style>
+  :root{
+    --purple:#6b2fd6; --purple-dark:#4a1fa0; --bg:#f6f4ff; --card:#fff;
+    --ink:#1f1b2e; --muted:#6b6580; --line:#e4def7; --ok:#0d7a52; --warn:#a35a00; --err:#b3261e;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#151221; --card:#1e1a2e; --ink:#efeaff; --muted:#a9a2c4; --line:#2e2843; --ok:#4ade9b; --warn:#ffb454; --err:#ff8a80; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{padding:30px 20px 10px;text-align:center}
+  h1{margin:0 0 6px;font-size:24px;letter-spacing:.5px}
+  .sub{color:var(--muted);font-size:13px}
+  .badge{display:inline-block;margin-top:12px;padding:3px 12px;border-radius:999px;
+    background:rgba(107,47,214,.12);color:var(--purple);font-size:12px;font-weight:600}
+  main{max-width:900px;margin:0 auto;padding:0 20px 50px}
+  .drop{display:block;margin:22px 0 16px;padding:38px 20px;border:2px dashed var(--line);border-radius:16px;
+    background:var(--card);text-align:center;cursor:pointer;transition:.15s}
+  .drop:hover,.drop.over{border-color:var(--purple);background:rgba(107,47,214,.06)}
+  .drop strong{display:block;font-size:16px;margin-bottom:6px}
+  .drop span{color:var(--muted);font-size:13px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0}
+  button{font:inherit;padding:9px 16px;border-radius:10px;border:1px solid var(--line);
+    background:var(--card);color:var(--ink);cursor:pointer}
+  button.primary{background:var(--purple);border-color:var(--purple);color:#fff;font-weight:600}
+  button.primary:hover{background:var(--purple-dark)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.mini{padding:3px 10px;font-size:12.5px;border-radius:8px}
+  input[type=password]{font:inherit;padding:8px 12px;border-radius:10px;border:1px solid var(--line);
+    background:var(--card);color:var(--ink);min-width:220px}
+  .pwdbox{position:relative;display:flex;align-items:flex-start;gap:6px}
+  #pwd{font:inherit;padding:8px 12px;border-radius:10px;border:1px solid var(--line);
+    background:var(--card);color:var(--ink);min-width:300px;max-width:420px;resize:vertical;line-height:1.5}
+  #pwd.mask{-webkit-text-security:disc;text-security:disc;letter-spacing:1px}
+  .eye{padding:8px 10px;white-space:nowrap;flex:0 0 auto;min-width:76px}
+  .hint{color:var(--muted);font-size:12.5px;margin-top:6px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+  .meta{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+  .meta b{color:var(--ink);font-weight:600}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+  th{color:var(--muted);font-weight:600;font-size:12.5px}
+  td.name{word-break:break-all}
+  td.act{width:80px;text-align:right}
+  .tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:600;
+    background:rgba(107,47,214,.12);color:var(--purple);margin-left:6px}
+  .msg{padding:10px 14px;border-radius:10px;margin:12px 0;font-size:13.5px}
+  .msg.err{background:rgba(179,38,30,.1);color:var(--err)}
+  .msg.ok{background:rgba(13,122,82,.1);color:var(--ok)}
+  .msg.warn{background:rgba(163,90,0,.12);color:var(--warn)}
+  .log{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;
+    font:12.5px/1.7 ui-monospace,Consolas,monospace;color:var(--muted);white-space:pre-wrap;
+    max-height:200px;overflow:auto}
+  .bar{height:6px;border-radius:99px;background:var(--line);overflow:hidden;margin:10px 0 0}
+  .bar i{display:block;height:100%;width:0;background:var(--purple);transition:width .3s}
+  footer{text-align:center;color:var(--muted);font-size:12px;padding:0 20px 40px}
+  a{color:var(--purple)}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>do压缩包 · 网页版</h1>
+  <div class="sub">把包拖进来就能解，7-Zip 引擎跑在浏览器里，<strong>文件不出你电脑</strong></div>
+  <div class="badge">WASM 真解 · zip / 7z / rar / tar / gz / xz / bz2</div>
+</header>
+
+<main>
+  <label class="drop" id="drop">
+    <strong>拖进压缩包（可以多选 / 分卷一起拖），或点这里选择</strong>
+    <span>支持 zip、7z、rar（含 rar5）、tar、gz、tgz、xz、bz2、cab、iso；后缀被改过的也认（只认文件头）</span>
+    <input type="file" id="file" class="hidden" multiple>
+  </label>
+
+  <div class="card hidden" id="info">
+    <div class="meta" id="meta"></div>
+    <div id="fakeNotice"></div>
+    <div class="row">
+      <div class="pwdbox">
+        <textarea id="pwd" rows="2" class="mask" placeholder="密码（没有就留空）；多个密码一行一个，会按顺序挨个试"></textarea>
+        <button id="eye" type="button" class="eye" title="显示 / 隐藏密码">👁 显示</button>
+      </div>
+      <button class="primary" id="go">开始解压</button>
+      <button id="reset">换一个包</button>
+    </div>
+    <div class="hint" id="pwdHint"></div>
+  </div>
+
+  <div class="card hidden" id="progressCard">
+    <div class="bar"><i id="barFill"></i></div>
+    <div class="log" id="log"></div>
+  </div>
+
+  <div id="result"></div>
+
+  <footer>
+    引擎：7-Zip 24.09（WASM）· 解压全部在本机内存完成，无任何上传请求<br>
+    客户端版本功能更全：分卷、7z 加密文件名、批量去密码、目录扫描式包检测
+  </footer>
+</main>
+
+<script src="./probe.js"></script>
+<script src="./vendor/_fflate.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>

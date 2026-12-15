@@ -28,3 +28,9 @@ android/source/.idea/
 _release/
 # 忽略构建中间产物
 web/_chk*.js
+
+# 网页版 WASM：依赖从 npm 装，只提交 vendor 产物
+web-wasm/node_modules/
+web-wasm/package.json
+web-wasm/package-lock.json
+web-wasm/.wrangler/

@@ -1,0 +1,23 @@
+# Cloudflare Pages 自定义响应头
+# 部署到 Cloudflare Pages 时这个文件会被自动识别（GitHub Pages 不支持）。
+
+# WASM 必须给对 MIME，否则浏览器会拒绝 instantiateStreaming
+/vendor/7zz.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=31536000, immutable
+
+/vendor/*
+  Cache-Control: public, max-age=86400
+
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: geolocation=(), microphone=(), camera=()
+
+# 说明：本页用的 7zz 是单线程 WASM，不需要 SharedArrayBuffer，
+# 所以这里刻意不开 COOP/COEP —— 开了反而会让跨域资源（CDN 字体、图标）被拦。
+# 将来要换成多线程 7z（-pthread 版本）时再打开下面两行：
+#
+# /*
+#   Cross-Origin-Opener-Policy: same-origin
+#   Cross-Origin-Embedder-Policy: require-corp

@@ -10,6 +10,7 @@
 [![Platform: Android](https://img.shields.io/badge/Android-14%20--%2017-3DDC84?logo=android&logoColor=white)](./android)
 [![Languages](https://img.shields.io/badge/i18n-%E4%B8%AD%E6%96%87%20%2F%20English%20%2F%20%E7%B9%81%E4%B8%AD%20%2F%20%E6%97%A5%E6%9C%AC%E8%AA%9E-6200EE)]()
 [![Web](https://img.shields.io/badge/Web-%E5%85%8D%E5%AE%89%E8%A3%85%E8%AF%95%E7%94%A8-00C853)](https://xiaoyao12740.github.io/do-archive-toolkit/web/)
+[![Web WASM](https://img.shields.io/badge/Web%20WASM-7z%20%2F%20rar%20%E7%9C%9F%E8%A7%A3-6B2FD6)](https://do-archive-web.pages.dev/)
 
 </div>
 
@@ -31,6 +32,7 @@
 | 🖥️ Windows（只要单文件） | [**doArchive.exe**](../../releases/latest/download/doArchive.exe) | 单可执行文件，放在任意目录运行 |
 | 📱 **安卓手机**（Android 14–17） | [**doArchive-Android-v5.2.0.apk**](../../releases/latest/download/doArchive-Android-v5.2.0.apk) | 安装包，允许"未知来源"后直接安装 |
 | 🌐 **什么也不想装** | [**网页版（免安装）**](https://xiaoyao12740.github.io/do-archive-toolkit/web/) | 拖进浏览器就能看内容、拿文件；文件不上传、不联网 |
+| 🌐 **要解 7z / rar 又不想装** | [**网页版 · WASM**](https://do-archive-web.pages.dev/) | 7-Zip 跑在浏览器里：7z / rar（含分卷）/ 密码池 / 嵌套全支持 |
 
 - Windows 装好后：解压整包 → 双击 `解压.bat` / `压缩.bat`，或直接运行 `doArchive.exe`；也可把压缩包**拖到 bat 上**。
 - 安卓装好后：首次运行授予"文件"权限；**升级请覆盖安装**，密码与设置会保留。
