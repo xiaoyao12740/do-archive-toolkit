@@ -91,4 +91,20 @@ CI 实际运行：`CI` run 49575146316 四作业全绿；`Verify Interop` run 49
 
 ## 十、交付记录
 
-见文末表格（收尾提交写入实际 SHA）。
+| 提交 | 分支 | 内容 |
+| --- | --- | --- |
+| `ad2f697` | `audit/p1p2-android-hardening` | P1/P2：引擎修复 F1–F4、JVM 单测 7 例、RAR4 样本生成器与 6 例结构测试 |
+| `ad54df7` | `audit/p3-windows-volumes` | P3：Windows 分卷 8 例 |
+| `a560e8d` | `audit/p7-sha256sums` | P7：清单工具 + 11 例 |
+| `e9e71e0` | `audit/p6-ci` | P6：`ci.yml` + `tools/run_tests.py` |
+| `fc76294` | `audit/p6-ci` | CI 修复：去掉下架的 `setup-android@v3` |
+| `adf16ba` | `audit/p8-docs` | P8：审计报告、验收矩阵、许可证、已知问题、开发者指南 + NOTICE/README 修正 |
+| `2e8fe9e` `ad59361` `3a320c3` `d5904d3` | `main` | 四个工作分支的合并提交 |
+| `fe087f3` | `main` | 完整性清单首次重建（149 条） |
+| `70e9183` | `main` | CI 修复后清单同步（对应全绿 run 49575146316） |
+
+远端状态：以上提交**全部已推送**到 `origin`；五个工作分支（`audit/p1p2-android-hardening`、`audit/p3-windows-volumes`、`audit/p7-sha256sums`、`audit/p6-ci`、`audit/p8-docs`）均存在于远端。
+
+远端 CI 证据：`CI` run **49575146316**（commit `70e9183`）四作业全绿；`Verify Interop` run 49575146311 全绿。
+
+main 最终 HEAD：为本文档之后的清单收尾提交（`chore(integrity)`），其 SHA 见交付消息与 GitHub `main` 分支顶端；`git rev-parse HEAD` 可复核，且 `git status --porcelain` 为空。
