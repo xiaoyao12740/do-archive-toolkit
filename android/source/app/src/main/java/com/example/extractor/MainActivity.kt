@@ -285,13 +285,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnDelSimple).setOnClickListener { deleteLogs("解压日志_简略") }
 
         // 支持从 intent 携带 root/pwd 路径自动开始（测试/深链用；服务本身不导出，安全）
-        val testRoot = intent.getStringExtra("root")
-        if (!testRoot.isNullOrEmpty()) {
-            rootPath = testRoot
-            tvPath.text = rootPath
-            testDelOverride = if (intent.hasExtra("del")) intent.getBooleanExtra("del", false) else null
-            startExtract(intent.getStringExtra("pwd"))
-        }
+        // C4：只在"首次创建"时消费一次，并立刻清掉 extra —— 否则 Activity 重建/旋转/
+        //      进程恢复会把同一批包再解一遍（uniqueDestDir 会分到 -1 目录，但仍是重复劳动）
+        if (savedInstanceState == null) consumeDeepLink(intent)
 
         ensureNotificationPermission()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -300,6 +296,30 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(progressReceiver, IntentFilter(ExtractService.BROADCAST_PROGRESS))
         }
         handler.postDelayed(progressTick, 500)
+    }
+
+    /**
+     * 消费 root/pwd/del 深链参数：填充路径并启动一次解压，然后把 extra 清掉。
+     * 清掉是关键 —— Activity 重建、进程恢复、再次 getIntent 都不会重复触发。
+     */
+    private fun consumeDeepLink(src: Intent?) {
+        val testRoot = src?.getStringExtra("root")
+        if (testRoot.isNullOrEmpty()) return
+        val pwd = src.getStringExtra("pwd")
+        testDelOverride = if (src.hasExtra("del")) src.getBooleanExtra("del", false) else null
+        src.removeExtra("root")
+        src.removeExtra("pwd")
+        src.removeExtra("del")
+        rootPath = testRoot
+        tvPath.text = rootPath
+        startExtract(pwd)
+    }
+
+    /** 已在前台时又收到深链（如 adb 再发一次）：同样消费一次，支持正常外部调用 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeDeepLink(intent)
     }
 
     override fun onResume() {

@@ -11,6 +11,7 @@ import com.example.extractor.MainActivity
 import com.example.extractor.R
 import com.example.extractor.data.PasswordDatabase
 import com.example.extractor.engine.ArchiveEngine
+import com.example.extractor.engine.LIMIT_PREFIX
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -231,8 +232,9 @@ class ExtractService : Service() {
         var result = tryExtract(a, dest, passwords, fmt, onProg)
 
         // 偶发失败自动重试 2 次（应对 arm64/系统瞬时资源问题）
+        // 但"超出资源限制"是确定性结果，重试只会再写一遍再删一遍，直接跳过
         var attempt = 1
-        while (!result.ok && attempt < 3) {
+        while (!result.ok && attempt < 3 && !result.reason.startsWith(LIMIT_PREFIX)) {
             attempt++
             try { Thread.sleep(300) } catch (_: InterruptedException) {}
             result = tryExtract(a, dest, passwords, fmt, onProg)

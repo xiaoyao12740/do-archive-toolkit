@@ -50,31 +50,68 @@ object ArchiveEngine {
 
     data class Result(val ok: Boolean, val reason: String = "")
 
-    /** 解压入口；密码可为空。onProgress 可选：回调包内解压进度百分比 0-100（仅 zip/7z 字节级、流式近似）。 */
-    fun extract(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    /**
+     * 解压入口；密码可为空。onProgress 可选：回调包内解压进度百分比 0-100（仅 zip/7z 字节级、流式近似）。
+     * limits 为资源上限（C1）：条目数 / 单文件 / 总量 / 剩余空间，默认值对正常用户无感。
+     */
+    fun extract(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         val fmt = detectFormat(file)
         return try {
+            // 声明值预检：只用来"提前拒绝明显异常"，真正的防线在写入过程里的流式计数
+            quotaPrecheck(file, dest, limits)?.let { return it }
             when (fmt) {
-                Format.ZIP -> extractZip(file, dest, password, onProgress)
-                Format.TAR -> extractTar(file, dest, onProgress)
-                Format.LZ4 -> extractLz4Chain(file, dest, password, onProgress)
-                Format.BZIP2 -> extractBzip2(file, dest, onProgress)
-                Format.RAR -> extractRar(file, dest, password)
+                Format.ZIP -> extractZip(file, dest, password, onProgress, limits)
+                Format.TAR -> extractTar(file, dest, onProgress, limits)
+                Format.LZ4 -> extractLz4Chain(file, dest, password, onProgress, limits)
+                Format.BZIP2 -> extractBzip2(file, dest, onProgress, limits)
+                Format.RAR -> extractRar(file, dest, password, onProgress, limits)
                 Format.SEVENZ -> {
                     // A3：极端 7z（"每字节一个块"的膨胀样本）会把内存打爆。
                     // 先用 header 信息做一次廉价预检，能快速失败就别等 OOM。
                     val blocked = sevenzGuard(file)
                     if (blocked != null) Result(false, blocked)
-                    else extractSevenz(file, dest, password, onProgress)
+                    else extractSevenz(file, dest, password, onProgress, limits)
                 }
                 else -> Result(false, "无法识别的压缩格式: ${file.name}")
             }
+        } catch (e: LimitExceededException) {
+            Result(false, e.message ?: "$LIMIT_PREFIX，已停止解压")
         } catch (e: OutOfMemoryError) {
             // A3：极端结构包（如"每字节一个数据块"的测试样本）可能把内存打爆
             Result(false, "内存不足：该包结构过于极端（疑似膨胀测试样本），建议改用电脑端 7-Zip 解压")
         } catch (e: Exception) {
             Result(false, friendlyError(e, fmt))
         }
+    }
+
+    /**
+     * 声明值预检（C1）：条目数 / 声明总量 / 剩余空间。
+     * - 加密包读不到可信 header，跳过（交给流式限制）
+     * - 探测本身失败也不阻断（流式限制仍然生效），避免因探测异常把正常包判死
+     * - 声明值异常（负数、溢出）一律按不可信处理，不据此放行
+     */
+    private fun quotaPrecheck(file: File, dest: File, limits: ExtractLimits): Result? {
+        val meta = try { ArchiveProbe.probe(file) } catch (e: Exception) { return null }
+        if (meta.encrypted == true) return null
+        if (meta.files >= 0 && meta.files > limits.maxEntries) {
+            return Result(false, "$LIMIT_PREFIX：包内共有 ${meta.files} 个文件条目，条目数超过上限 " +
+                "${limits.maxEntries} 个，已停止解压且未写入任何文件")
+        }
+        val total = meta.totalBytes
+        if (total > 0) {
+            if (total > limits.maxTotalBytes) {
+                return Result(false, "$LIMIT_PREFIX：包内声明解压总量 ${ResourceGuard.human(total)}，" +
+                    "超过上限 ${ResourceGuard.human(limits.maxTotalBytes)}，已停止解压且未写入任何文件")
+            }
+            val g = ResourceGuard(limits)
+            try {
+                g.ensureSpace(dest, total)
+            } catch (e: LimitExceededException) {
+                return Result(false, e.message ?: "$LIMIT_PREFIX：剩余空间不足")
+            }
+        }
+        return null
     }
 
     /** 把底层异常翻译成人能看懂的原因（对标 7-Zip/PeaZip 的错误提示口径） */
@@ -100,23 +137,26 @@ object ArchiveEngine {
     private val unrarLock = Any()
 
     /** rar 用 RARLAB unrar（JNI，完整支持 rar4/rar5 加密分卷）；失败回退 libarchive */
-    private fun extractRar(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractRar(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                           limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         if (UnrarBridge.isAvailable) {
             return synchronized(unrarLock) {
                 try {
                     dest.mkdirs()
                     val err = UnrarBridge.extract(file.absolutePath, dest.absolutePath, password)
                     if (err.isEmpty()) { finishProgress(onProgress); Result(true) }
-                    else extractNative(file, dest, password, onProgress)
+                    else extractNative(file, dest, password, onProgress, limits)
                 } catch (e: Exception) {
-                    extractNative(file, dest, password, onProgress)
+                    extractNative(file, dest, password, onProgress, limits)
                 }
             }
         }
-        return extractNative(file, dest, password, onProgress)
+        return extractNative(file, dest, password, onProgress, limits)
     }
 
-    private fun extractZip(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractZip(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                           limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
+        val guard = ResourceGuard(limits)
         // zip 分卷：先按序拼接 .001~.NNN 成完整 zip（WinZip spanning，libarchive 不认多卷 zip）
         // 缺片时不拼接（拼出来必然是残包），直接明确报缺哪一片
         zipVolumeGap(file)?.let { return Result(false, it) }
@@ -132,9 +172,10 @@ object ArchiveEngine {
                     for (h in headers) {
                         val out = requireSafeMember(dest, h.fileName)
                         if (h.isDirectory) { out.mkdirs(); continue }
+                        guard.beginEntry(h.uncompressedSize, h.fileName)
                         out.parentFile?.mkdirs()
                         zf.getInputStream(h).use { input ->
-                            out.outputStream().use { output ->
+                            guard.wrap(out.outputStream()).use { output ->
                                 val buf = ByteArray(65536); var n: Int
                                 while (input.read(buf).also { n = it } > 0) output.write(buf, 0, n)
                             }
@@ -147,13 +188,17 @@ object ArchiveEngine {
             } catch (e: SecurityException) {
                 merged?.delete()
                 return Result(false, e.message ?: "包内存在不安全的成员路径")
+            } catch (e: LimitExceededException) {
+                // 超限：绝不回退到其它后端重解一次（那等于绕过限制）
+                merged?.delete()
+                return Result(false, e.message ?: "$LIMIT_PREFIX，已停止解压")
             } catch (e: Exception) {
                 merged?.delete()
                 if (!LibArchiveBridge.isAvailable()) {
                     return Result(false, e.message ?: "加密 zip 解压失败")
                 }
                 // 否则回退 libarchive（可能密码不对，保留错误上报）
-                return extractNative(file, dest, password)
+                return extractNative(file, dest, password, onProgress, limits)
             }
         }
         return try {
@@ -162,14 +207,23 @@ object ArchiveEngine {
                 // 先整体校验成员路径，任何一项不安全立即中止，避免写到一半才失败
                 entries.forEach { requireSafeMember(dest, it.name) }
                 val totalBytes = entries.filter { !it.isDirectory }.sumOf { it.size }
+                // 声明总量与剩余空间：明显装不下就别开始写
+                if (totalBytes > 0) {
+                    if (totalBytes > limits.maxTotalBytes) {
+                        throw LimitExceededException("$LIMIT_PREFIX：包内声明解压总量 ${ResourceGuard.human(totalBytes)}，" +
+                            "超过上限 ${ResourceGuard.human(limits.maxTotalBytes)}，已停止解压且未写入任何文件")
+                    }
+                    guard.ensureSpace(dest, totalBytes)
+                }
                 var written = 0L; var lastPct = -1
                 for (e in entries) {
                     val out = requireSafeMember(dest, e.name)
                     if (e.isDirectory) out.mkdirs()
                     else {
+                        guard.beginEntry(e.size, e.name)
                         out.parentFile?.mkdirs()
                         zip.getInputStream(e).use { input ->
-                            out.outputStream().use { output ->
+                            guard.wrap(out.outputStream()).use { output ->
                                 val buf = ByteArray(65536); var n: Int
                                 while (input.read(buf).also { n = it } > 0) {
                                     output.write(buf, 0, n); written += n
@@ -188,8 +242,11 @@ object ArchiveEngine {
         } catch (e: SecurityException) {
             // 路径校验失败：不再回退其它后端重解，直接上报
             Result(false, e.message ?: "包内存在不安全的成员路径")
+        } catch (e: LimitExceededException) {
+            // 超限同样不回退：回退等于绕开限制再解一遍
+            Result(false, e.message ?: "$LIMIT_PREFIX，已停止解压")
         } catch (e: Exception) {
-            if (LibArchiveBridge.isAvailable()) extractNative(file, dest, password)
+            if (LibArchiveBridge.isAvailable()) extractNative(file, dest, password, onProgress, limits)
             else Result(false, e.message ?: "zip 解压失败")
         }.also { merged?.delete() }
     }
@@ -260,8 +317,10 @@ object ArchiveEngine {
         return merged
     }
 
-    private fun extractTar(file: File, dest: File, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractTar(file: File, dest: File, onProgress: ((Int) -> Unit)? = null,
+                           limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         val packSize = file.length()
+        val guard = ResourceGuard(limits)
         try {
             return java.io.BufferedInputStream(java.io.FileInputStream(file)).use { base ->
                 if (isGzip(base)) {
@@ -277,8 +336,9 @@ object ArchiveEngine {
                                     ?: throw SecurityException("包内存在不安全的成员路径，已中止解压：${entry.name}")
                                 if (entry.isDirectory) out.mkdirs()
                                 else {
+                                    guard.beginEntry(entry.size, entry.name)
                                     out.parentFile?.mkdirs()
-                                    copyCounted(tar, out.outputStream(), packSize, onProgress)
+                                    copyCounted(tar, guard.wrap(out.outputStream()), packSize, onProgress)
                                 }
                                 entry = tar.nextEntry
                             }
@@ -292,8 +352,9 @@ object ArchiveEngine {
                             ?: file.name.removeSuffix(".gz").removeSuffix(".GZ")
                         val out = safeResolveStrict(dest, innerName)
                             ?: return Result(false, "包内记录的文件名不安全，已中止解压：$innerName")
+                        guard.beginEntry(-1L, innerName)
                         out.parentFile?.mkdirs()
-                        copyCounted(gzBuf, out.outputStream(), packSize, onProgress)
+                        copyCounted(gzBuf, guard.wrap(out.outputStream()), packSize, onProgress)
                         Result(true)
                     }
                 } else {
@@ -306,8 +367,9 @@ object ArchiveEngine {
                                 ?: throw SecurityException("包内存在不安全的成员路径，已中止解压：${entry.name}")
                             if (entry.isDirectory) out.mkdirs()
                             else {
+                                guard.beginEntry(entry.size, entry.name)
                                 out.parentFile?.mkdirs()
-                                tar.copyTo(out.outputStream())
+                                copyCounted(tar, guard.wrap(out.outputStream()), packSize, onProgress)
                             }
                             entry = tar.nextEntry
                         }
@@ -357,17 +419,20 @@ object ArchiveEngine {
     }
 
     /** lz4 解出内层文件，再继续按内容递归解压（对应 PC 端套娃逻辑） */
-    private fun extractLz4Chain(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractLz4Chain(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                                limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         val inner = File(dest, file.name.removeSuffix(".lz4").removeSuffix(".LZ4"))
+        val guard = ResourceGuard(limits)
         try {
             inner.parentFile?.mkdirs()
+            guard.beginEntry(-1L, inner.name)
             LZ4FrameInputStream(BufferedInputStream(FileInputStream(file))).use { lz4 ->
-                inner.outputStream().use { output -> copyCounted(lz4, output, file.length(), onProgress) }
+                inner.outputStream().use { output -> copyCounted(lz4, guard.wrap(output), file.length(), onProgress) }
             }
             if (!inner.isFile) return Result(false, "lz4 解压产物缺失")
             // 内层若是压缩包则继续套娃
             val innerFmt = detectFormat(inner)
-            return if (innerFmt != Format.UNKNOWN) extract(inner, dest, password)
+            return if (innerFmt != Format.UNKNOWN) extract(inner, dest, password, limits = limits)
             else Result(true)
         } catch (e: Exception) {
             return Result(false, e.message ?: "lz4 解压失败")
@@ -375,12 +440,15 @@ object ArchiveEngine {
     }
 
     /** bzip2：流压缩（压单个文件），解出内层文件；若内层仍是压缩包由调用方(nestedExtract)续解 */
-    private fun extractBzip2(file: File, dest: File, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractBzip2(file: File, dest: File, onProgress: ((Int) -> Unit)? = null,
+                             limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         val inner = File(dest, file.name.removeSuffix(".bz2").removeSuffix(".bzip2").removeSuffix(".BZ2"))
+        val guard = ResourceGuard(limits)
         try {
             inner.parentFile?.mkdirs()
+            guard.beginEntry(-1L, inner.name)
             BZip2CompressorInputStream(BufferedInputStream(FileInputStream(file))).use { bz ->
-                inner.outputStream().use { o -> copyCounted(bz, o, file.length(), onProgress) }
+                inner.outputStream().use { o -> copyCounted(bz, guard.wrap(o), file.length(), onProgress) }
             }
             if (!inner.isFile) return Result(false, "bzip2 解压产物缺失")
             return Result(true)
@@ -415,23 +483,27 @@ object ArchiveEngine {
     }
 
     /** 7z：加密走 sevenzipjbinding（官方 7-Zip，AES 加密完整解压）；无加密走 libarchive/纯 Java */
-    private fun extractSevenz(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractSevenz(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                              limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         if (password != null) {
-            val r = extract7zSevenZip(file, dest, password, onProgress)
+            val r = extract7zSevenZip(file, dest, password, onProgress, limits)
             if (r.ok) return r
             // 安全校验失败绝不回退到其它后端（否则等于绕开路径校验再解一次）
             if (r.reason.startsWith(UNSAFE_PATH_PREFIX)) return r
+            if (r.reason.startsWith(LIMIT_PREFIX)) return r
             // sevenzip 失败（可能密码错）回退 libarchive 上报原因
-            return extractNative(file, dest, password, onProgress)
+            return extractNative(file, dest, password, onProgress, limits)
         }
-        return extractNative(file, dest, password, onProgress)
+        return extractNative(file, dest, password, onProgress, limits)
     }
 
     /** 路径安全拒绝的统一前缀，用于阻止失败后回退到其它解压后端 */
     const val UNSAFE_PATH_PREFIX = "包内存在不安全的成员路径"
 
     /** 用 commons-compress SevenZFile 解加密 7z（纯 Java，支持 AES-256） */
-    private fun extract7zSevenZip(file: File, dest: File, password: String, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extract7zSevenZip(file: File, dest: File, password: String, onProgress: ((Int) -> Unit)? = null,
+                                  limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
+        val guard = ResourceGuard(limits)
         return try {
             val sevenZ = org.apache.commons.compress.archivers.sevenz.SevenZFile(file, password.toCharArray())
             try {
@@ -444,12 +516,14 @@ object ArchiveEngine {
                     if (entry.isDirectory) {
                         out.mkdirs()
                     } else {
+                        guard.beginEntry(entry.size, name)
                         out.parentFile?.mkdirs()
                         java.io.FileOutputStream(out).use { fos ->
                             val buf = ByteArray(8192)
                             var n: Int
+                            val counted = guard.wrap(fos)
                             while (sevenZ.read(buf).also { n = it } > 0) {
-                                fos.write(buf, 0, n); written += n
+                                counted.write(buf, 0, n); written += n
                                 if (packSize > 0) {
                                     val pct = (written * 100 / packSize).toInt()
                                     if (pct != lastPct) { lastPct = pct; onProgress?.invoke(pct.coerceIn(0, 100)) }
@@ -464,6 +538,8 @@ object ArchiveEngine {
             }
             finishProgress(onProgress)
             Result(true)
+        } catch (e: LimitExceededException) {
+            Result(false, e.message ?: "$LIMIT_PREFIX，已停止解压")
         } catch (e: Exception) {
             android.util.Log.e("SevenZip", "加密7z解压失败: ${e.message}")
             Result(false, e.message ?: "加密 7z 解压失败")
@@ -471,26 +547,29 @@ object ArchiveEngine {
     }
 
     /** rar / 7z：优先 libarchive（rar5/分卷/加密 7z），rar4 降级 junrar */
-    private fun extractNative(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extractNative(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                              limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         if (LibArchiveBridge.isAvailable()) {
             val r = LibArchiveBridge.extract(file.absolutePath, dest.absolutePath, password)
             if (r.first) { finishProgress(onProgress); return Result(true) }
             // rar4 兜底：libarchive 失败且非加密时尝试 junrar
             if (detectFormat(file) == Format.RAR && password == null) {
-                return extractRar4(file, dest)
+                return extractRar4(file, dest, limits)
             }
             return Result(false, r.second)
         }
         // libarchive 未就绪：rar4 用 junrar，7z 用 commons-compress
         return when (detectFormat(file)) {
-            Format.RAR -> extractRar4(file, dest)
-            Format.SEVENZ -> extract7zPlain(file, dest, password, onProgress)
+            Format.RAR -> extractRar4(file, dest, limits)
+            Format.SEVENZ -> extract7zPlain(file, dest, password, onProgress, limits)
             else -> Result(false, "原生库不可用")
         }
     }
 
     /** 纯 Java 解 7z（无加密） */
-    private fun extract7zPlain(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
+    private fun extract7zPlain(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null,
+                               limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
+        val guard = ResourceGuard(limits)
         return try {
             val szf = if (password != null && LibArchiveBridge.isAvailable()) {
                 val r = LibArchiveBridge.extract(file.absolutePath, dest.absolutePath, password)
@@ -505,12 +584,14 @@ object ArchiveEngine {
                         val out = requireSafeMember(dest, entry.name)
                         if (entry.isDirectory) out.mkdirs()
                         else {
+                            guard.beginEntry(entry.size, entry.name)
                             out.parentFile?.mkdirs()
                             val buf = ByteArray(65536)
                             out.outputStream().use { output ->
+                                val counted = guard.wrap(output)
                                 var n = sz.read(buf)
                                 while (n != -1) {
-                                    output.write(buf, 0, n); written += n
+                                    counted.write(buf, 0, n); written += n
                                     if (packSize > 0) {
                                         val pct = (written * 100 / packSize).toInt()
                                         if (pct != lastPct) { lastPct = pct; onProgress?.invoke(pct.coerceIn(0, 100)) }
@@ -525,18 +606,21 @@ object ArchiveEngine {
                 finishProgress(onProgress)
             }
             Result(true)
+        } catch (e: LimitExceededException) {
+            Result(false, e.message ?: "$LIMIT_PREFIX，已停止解压")
         } catch (e: Exception) {
             Result(false, e.message ?: "7z 解压失败")
         }
     }
 
-    private fun extractRar4(file: File, dest: File): Result {
+    private fun extractRar4(file: File, dest: File, limits: ExtractLimits = ExtractLimits.DEFAULT): Result {
         return try {
             // junrar 无法保证成员路径过滤，先预扫；预扫失败即拒绝，不进入解压
-            rarPrecheck(file, dest)?.let { return it }
+            rarPrecheck(file, dest, limits)?.let { return it }
             dest.mkdirs()
             com.github.junrar.Junrar.extract(file, dest)
-            Result(true)
+            // junrar 拿不到写入流，只能在落盘后核对实际产出，超限即判失败（上层会整目录清理）
+            postCheckQuota(dest, limits)
         } catch (e: Exception) {
             Result(false, e.message ?: "rar4 解压失败")
         }
@@ -574,7 +658,8 @@ object ArchiveEngine {
     }
 
     /** 预扫 rar4 成员名（junrar 无内置路径过滤保证，失败一律关闭） */
-    private fun rarPrecheck(file: File, dest: File): Result? {
+    private fun rarPrecheck(file: File, dest: File,
+                            limits: ExtractLimits = ExtractLimits.DEFAULT): Result? {
         return try {
             com.github.junrar.Archive(file).use { ar ->
                 val headers = ar.fileHeaders ?: return Result(false, "rar 结构预检失败：读不到文件表，已中止解压")
@@ -583,10 +668,20 @@ object ArchiveEngine {
                 if (headers.isEmpty()) {
                     return Result(false, "包内没有任何文件条目（结构异常或空包），已中止解压且未写入任何文件")
                 }
+                if (headers.size > limits.maxEntries) {
+                    return Result(false, "$LIMIT_PREFIX：包内声明 ${headers.size} 个条目，超过上限 " +
+                        "${limits.maxEntries} 个，已停止解压且未写入任何文件")
+                }
                 for (h in headers) {
                     val name = h.fileName ?: continue
                     if (safeResolveStrict(dest, name) == null) {
                         return Result(false, "包内存在不安全的成员路径，已中止解压：$name")
+                    }
+                    // junrar 无法在写入时计数，只能靠声明值先拦一道；落盘后再用 postCheckQuota 复核
+                    val declared = try { h.fullUnpackSize } catch (_: Throwable) { -1L }
+                    if (declared > limits.maxSingleFileBytes) {
+                        return Result(false, "$LIMIT_PREFIX：包内声明单个文件 ${ResourceGuard.human(declared)}，" +
+                            "超过单文件上限 ${ResourceGuard.human(limits.maxSingleFileBytes)}（$name），已停止解压")
                     }
                 }
             }
@@ -594,6 +689,39 @@ object ArchiveEngine {
         } catch (ex: Exception) {
             Result(false, "rar 结构预检失败，已中止解压且未写入任何文件：${ex.message ?: ex.javaClass.simpleName}")
         }
+    }
+
+    /**
+     * 落盘后复核（用于无法拦截写入流的后端，例如 junrar）：
+     * 实际文件数 / 单文件 / 总量 任一超限即判失败，由上层清理整目录。
+     */
+    private fun postCheckQuota(dest: File, limits: ExtractLimits): Result {
+        var files = 0L
+        var total = 0L
+        var biggest = 0L
+        try {
+            dest.walkTopDown().forEach { f ->
+                if (f.isFile) {
+                    files += 1
+                    total += f.length()
+                    if (f.length() > biggest) biggest = f.length()
+                }
+            }
+        } catch (_: Exception) {
+            return Result(true) // 复核自身失败不改变解压结论
+        }
+        if (files > limits.maxEntries) {
+            return Result(false, "$LIMIT_PREFIX：实际解出 $files 个文件，超过上限 ${limits.maxEntries} 个，已停止并清理")
+        }
+        if (biggest > limits.maxSingleFileBytes) {
+            return Result(false, "$LIMIT_PREFIX：实际解出单个文件 ${ResourceGuard.human(biggest)}，" +
+                "超过单文件上限 ${ResourceGuard.human(limits.maxSingleFileBytes)}，已停止并清理")
+        }
+        if (total > limits.maxTotalBytes) {
+            return Result(false, "$LIMIT_PREFIX：实际解出总量 ${ResourceGuard.human(total)}，" +
+                "超过上限 ${ResourceGuard.human(limits.maxTotalBytes)}，已停止并清理")
+        }
+        return Result(true)
     }
     /**
      * 严格防路径穿越：把成员名映射到 dest 内，遇到不可信的名字直接拒绝（返回 null）。
