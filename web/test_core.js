@@ -81,5 +81,79 @@ check("gzip 单文件与 tar.gz 分流正确", function () {
   eq(Buffer.from(r1.files["note.txt"]).toString("utf8"), "hello 中文\n", "单文件 gzip 内容");
 });
 
+// 7) 手工构造 tar（512 字节头 + 数据），用于资源上限用例
+function makeTar(entries) {
+  const blocks = [];
+  for (const e of entries) {
+    const h = Buffer.alloc(512, 0);
+    h.write(e.name, 0, 100, "utf8");
+    h.write("0000644\0", 100, 8);
+    h.write("0000000\0", 108, 8);
+    h.write("0000000\0", 116, 8);
+    h.write(e.size.toString(8).padStart(11, "0") + "\0", 124, 12);
+    h.write("00000000000\0", 136, 12);
+    h.write("        ", 148, 8);
+    h.write(e.type || "0", 156, 1);
+    h.write("ustar\0" + "00", 257, 8);
+    blocks.push(h);
+    if (e.size > 0) {
+      const data = Buffer.alloc(Math.ceil(e.size / 512) * 512, 0);
+      data.fill(65, 0, e.size);
+      blocks.push(data);
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(blocks);
+}
+
+check("tar 正常包（3 条）在默认限制下可解析", function () {
+  const tar = makeTar([
+    { name: "a.txt", size: 10 }, { name: "b.txt", size: 20 }, { name: "c.txt", size: 0 },
+  ]);
+  const r = Core.parse("t.tar", tar);
+  eq(r.kind, "tar", "格式");
+  eq(Object.keys(r.files).length, 3, "条目数");
+  eq(Buffer.from(r.files["a.txt"]).length, 10, "内容长度");
+});
+
+check("tar 条目数超限被拒绝", function () {
+  const tar = makeTar([
+    { name: "a", size: 1 }, { name: "b", size: 1 }, { name: "c", size: 1 },
+  ]);
+  const old = Core.limits();
+  Core.setLimits({ maxEntries: 2 });
+  let err = "";
+  try { Core.parse("t.tar", tar); } catch (e) { err = e.message; }
+  Core.setLimits(old);
+  if (err.indexOf("已超出资源限制") < 0) throw new Error("未报资源限制：" + err);
+});
+
+check("tar 声明单个文件 8 GiB 时在分配前就拒绝", function () {
+  // 只写头声明 8 GiB，不写数据：老实现会 slice 出巨大缓冲，新实现必须先拒绝
+  const tar = makeTar([{ name: "bomb.bin", size: 8 * 1024 * 1024 * 1024 }]).subarray(0, 512);
+  let err = "";
+  try { Core.parse("bomb.tar", Buffer.concat([tar, Buffer.alloc(1024, 0)])); } catch (e) { err = e.message; }
+  if (err.indexOf("已超出资源限制") < 0) throw new Error("未报资源限制：" + err);
+});
+
+check("zip 目录声明超限时解压前拒绝", function () {
+  const buf = fs.readFileSync(path.join(dir, "sample.zip"));
+  const old = Core.limits();
+  Core.setLimits({ maxEntries: 3 });
+  let err = "";
+  try { Core.parse("sample.zip", buf); } catch (e) { err = e.message; }
+  Core.setLimits(old);
+  if (err.indexOf("已超出资源限制") < 0) throw new Error("未报资源限制：" + err);
+});
+
+check("gzip 尾部 ISIZE 超限时提前拒绝", function () {
+  const plain = Buffer.alloc(1024, 66);
+  const gz = zlib.gzipSync(plain);
+  gz.writeUInt32LE(0xf0000000, gz.length - 4); // 伪造成 3.75 GB
+  let err = "";
+  try { Core.parse("huge.gz", gz); } catch (e) { err = e.message; }
+  if (err.indexOf("已超出资源限制") < 0) throw new Error("未报资源限制：" + err);
+});
+
 console.log("\n结果：PASS " + pass + " / FAIL " + fail);
 process.exit(fail === 0 ? 0 : 1);
