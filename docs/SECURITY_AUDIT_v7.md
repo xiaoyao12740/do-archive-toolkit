@@ -165,7 +165,21 @@ D1 资源消耗：解压全程 `TOTAL PSS 94 MB / Java Heap 17 MB / Native Heap 
 | N3/N4 | RAR5、加密 RAR、RAR 分卷 | 保持 NOT TESTED（不改 PASS） |
 | N5 | 单文件 >4 GiB ZIP64 端到端 | NOT TESTED |
 
-## 八、阈值决策请求（集中列出，不擅自定稿）
+## 九、远端交付与独立验收（GitHub）
+
+| 项 | 结果 |
+| --- | --- |
+| 工作分支推送 | `audit/r7-android-limits`(`ea55584`)、`audit/r7-web-limits`(`54e7c70`)、`audit/r7-licenses`(`a3e8b3d`)、`audit/r7-release`(`b1a2a22`) 均已推送远端 |
+| 合并进 main | `bf39977` / `4bd27ba` / `03cbc43` / `0f73e6f`（`--no-ff`） |
+| 最终代码 SHA | `3bf830bd7a5af88e7d48c6469b54b1a6f2483473` |
+| CI | Run [49602496309](https://github.com/xiaoyao12740/do-archive-toolkit/actions/runs/49602496309) ✅ 4/4 作业成功 |
+| Verify Interop | Run [49602496402](https://github.com/xiaoyao12740/do-archive-toolkit/actions/runs/49602496402) ✅ |
+| Verify Web (WASM) | Run [49603143244](https://github.com/xiaoyao12740/do-archive-toolkit/actions/runs/49603143244) ✅（路径过滤导致未随 push 触发，手动 dispatch 补跑） |
+| 一次真实失败（保留） | Run [49601190622](https://github.com/xiaoyao12740/do-archive-toolkit/actions/runs/49601190622) ❌：测试自己的 `Buffer.alloc(8 GiB)` 在 CI 的 Node 上抛错；已修 `makeTar` 加 `noData`，未删用例未放宽断言 |
+| 干净 clone | `D:\_do_test\clean_v7`，HEAD `3bf830b`，`git status` 干净；`run_tests.py` 5/5、`SHA256SUMS` 160 条通过、WASM 自检通过、`gradle test+assembleDebug` 17 例 0 失败、`pyinstaller` 打包成功 |
+| 产物可复现性 | **exe 字节不保证一致**（PyInstaller 嵌入时间戳）：仓库内 8,334,346 B vs clone 后 8,335,367 B。属工具特性，已在 RC 文档写明，不作为缺陷隐瞒 |
+
+## 十、阈值决策请求（集中列出，不擅自定稿）
 
 1. **Android 单文件上限 4 GiB** 是否太小？（>4 GiB 的镜像/视频会被拒）
 2. **Android 总量上限 32 GiB** 是否过大？（低端设备可能先写满存储；`ensureSpace` 会按剩余空间提前拒）
