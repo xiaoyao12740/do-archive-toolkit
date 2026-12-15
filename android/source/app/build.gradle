@@ -39,8 +39,8 @@ android {
         applicationId "com.example.extractor"
         minSdk 28
         targetSdk 34
-        versionCode 520
-        versionName "5.2.0"
+        versionCode 521
+        versionName "5.2.1"
 
         ndk {
             abiFilters 'arm64-v8a', 'x86_64'
@@ -88,6 +88,14 @@ android {
         unitTests {
             // 纯 Java 解压路径的单测不依赖真机；遇到 android.* 打桩时返回默认值而不是抛异常
             returnDefaultValues = true
+            // C5：Windows 下项目路径含中文时，test worker 会用系统代码页解码 classpath，
+            // 导致"类确实在 classpath 里却 ClassNotFoundException"。显式固定 UTF-8，
+            // 并在命令行留一份工作目录，便于排查是否仍然取不到。
+            all {
+                it.systemProperty('file.encoding', 'UTF-8')
+                it.jvmArgs '-Dfile.encoding=UTF-8', '-Dsun.jnu.encoding=UTF-8'
+                it.testLogging { exceptionFormat = 'full' }
+            }
         }
     }
 }

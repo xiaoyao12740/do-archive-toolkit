@@ -1,8 +1,9 @@
 # 项目验收矩阵 / 跨平台兼容性矩阵
 
-- 基线：v5.2.0 · main（第六轮整合后）
+- 基线：v5.2.1 · 第七轮（安全收尾）
 - 图例：✅ 有实现且有证据 · 🟡 有实现但证据不足 · ⛔ 明确不支持 · ⬜ 未实现
 - 「自动化」= 有可重复运行的测试；「真机」= Android 实机执行过；「实测」= Windows 端真实文件系统实测
+- **口径变更**：不再要求 Android 11 真机作为发布阻塞项（用户决定，2026-12-16）。历史 Android 11 记录原样保留、不改写；当前主要真机验收设备为 realme RMX5200 / Android 16 / SDK 36。
 
 ## 一、功能验收矩阵
 
@@ -12,18 +13,20 @@
 | ZIP 分卷（.z01/.zip.001） | ✅ | ✅ `test_volumes` | ✅ | 🟡 仅代码级 | ✅ 流式拼接+缺片检查 | ⛔ | Android 未做真机分卷包 |
 | ZIP AES-256 加密 | ✅（7z） | 🟡 | ✅ | ✅ 第四轮 5 例 | ✅ zip4j+五态校验 | ⛔ 明确提示用客户端 | — |
 | ZIP 混合加密（首条明文） | ✅ | — | — | ✅ 第五轮 | ✅ 取首个加密条目 | ⛔ | — |
-| ZIP64（>4 GiB / >65535 条目） | ✅ | ⬜ | NOT TESTED | NOT TESTED | ✅（commons-compress） | 🟡 内存受限 | 未做 >4 GiB 端到端 |
+| ZIP64（>65535 条目） | ✅ | 🟡 | NOT TESTED | **✅ 65536 条目真机解完**（v7） | ✅ commons-compress + 资源上限 | 🟡 内存受限 | 见 `SECURITY_AUDIT_v7.md` 4.2 |
+| ZIP64（单文件 >4 GiB） | ✅ | ⬜ | NOT TESTED | NOT TESTED | ✅ 声明值上限 4 GiB | 🟡 | 未做端到端落盘（N5） |
 | RAR4 解压 | ✅（7z） | ✅ `test_rar4_samples` + 真机 | ✅ | ✅ 9 例 | ✅ junrar | ⛔ 明确报错 | — |
-| RAR5 解压 | ✅（7z） | ⬜ | ✅（7z 侧） | ⛔ 不可用 | ⛔ 需 libarchive，包内无 .so | ⛔ | 见 F5 |
-| 加密 RAR | ✅（7z） | ⬜ | NOT TESTED | NOT TESTED | ⛔ 无原生库 | ⛔ | 无样本可合法构造 |
+| RAR5 解压 | ✅（7z） | ⬜ | ✅（7z 侧） | ⛔ 不可用 | ⛔ 包内无 `.so`（实测 0 条） | ⛔ | 保持明确报错，未测试状态不改 PASS |
+| 加密 RAR | ✅（7z） | ⬜ | NOT TESTED | NOT TESTED | ⛔ 无原生库 | ⛔ | 无样本可合法构造（N4） |
 | 7z 普通 | ✅ | ✅ interop CI | ✅ | ✅ | ✅ commons-compress | ✅ 7zz.wasm | — |
 | 7z 加密 | ✅ | ⬜ | ✅ | 🟡 | ✅ SevenZFile(AES) | ✅（第四/五轮） | — |
 | 7z 极端结构（每字节一块） | ✅ | ⬜ | ✅ | ✅ 快速失败提示 | ✅ `sevenzGuard` | ✅ 25000 条目用例 | — |
-| TAR / TAR.GZ | ✅ | ✅ 12 例 | ✅ | ✅ | ✅ | 🟡 自研极简解析 | Web 端不处理 GNU 长名以外的扩展 |
-| GZIP 单文件 | ✅ | ✅ | ✅ | ✅（XZ/GBK 等） | ✅ 头部文件名不可信 | ✅ | — |
+| TAR / TAR.GZ | ✅ | ✅ 12 例 + Web 5 例 | ✅ | ✅ | ✅ | ✅ 自研解析 + 条目/体积上限（v7） | Web 端不处理 GNU 长名以外的扩展 |
+| GZIP 单文件 | ✅ | ✅ | ✅ | ✅（XZ/GBK 等） | ✅ 头部文件名不可信 | ✅ ISIZE 预判上限（v7） | — |
 | BZIP2 / XZ / LZ4 | ✅ | ⬜ | ✅ | ✅ | ✅ | ✅（xz 走 7zz） | — |
 | 压缩（7z/zip/tar，含加密、分卷、按目标体积） | ✅ | ✅ interop CI | ✅ | ✅ | ✅ | ⛔ | Web 端只解不压 |
-| 嵌套解压（多格式多层） | ✅ | ⬜ | ✅ | ✅ 深度 10 | ✅ | ✅ 单层上限 | Android 无总量硬上限 |
+| 嵌套解压（多格式多层） | ✅ | ⬜ | ✅ | ✅ 深度 10 | ✅ 深度 10 + 资源上限 | ✅ 单层上限 | — |
+| **解压资源上限（防写满存储 / 防炸内存）** | N/A（有意不限） | ✅ JVM 10 例 + Web 5 例 | — | **✅ 真机 2 例**（v7） | ✅ 200k 条目 / 4 GiB 单文件 / 32 GiB 总量 | ✅ 20k 条目 / 256 MiB / 512 MiB | 默认值可调，见 `SECURITY_AUDIT_v7.md` 3.3 |
 | 密码本（解密本/加密本） | ✅ | ⬜ | ✅ | ✅ | ✅ SQLite | ⛔ | — |
 | 包检测 / 嵌套树 | ✅ | ⬜ | ✅ | ✅ | ✅ | ✅ | — |
 | 批量去密码 | ✅ | ⬜ | ✅ | ✅ | ✅ | ⛔ | Windows 的 rar 层依赖本机 WinRAR |
@@ -44,20 +47,27 @@
 | 损坏数据 | 校验失败 + 保留原包 | `INCOMPLETE`/`ERROR`，不复用密码框 | 抛「结构异常」 | ✅ 一致（都不静默成功） |
 | 解压路径规则 | 由 7z 规范化 + 落位避让 | `safeResolveStrict` 严格拒绝 | 只命名不落盘 | 🟡 策略不同（见下） |
 | 重名处理 | 自动 `-1/-2`，不覆盖 | 目标目录唯一化，不覆盖 | 内存覆盖（后者胜） | 🟡 有差异，已文档化 |
-| 失败清理 | 临时目录整体丢弃 | 整目录清空（本轮修复） | 无落盘 | ✅ 一致（零残留） |
-| 大文件 | 节省内存的 `7z t` | 流式 + 无硬上限 | 受浏览器内存限制 | 🟡 各有约束 |
+| 失败清理 | 临时目录整体丢弃 | 整目录清空 | 无落盘 | ✅ 一致（零残留） |
+| **超限行为** | 不设限（用户与磁盘自负） | 失败关闭 + 零残留 + 原包保留 | 前置拒绝 + 明确提示 | ✅ 三端都"不静默降级" |
+| 大文件 | 节省内存的 `7z t` | 流式写盘 + 32 GiB 上限 | 受浏览器内存限制（512 MiB） | 🟡 各有约束，已量化 |
 | 加密格式支持 | 最全（7z 能力） | ZIP AES / 7z AES / RAR4 | 仅 7z（含加密） | 🟡 已文档化 |
 
 **路径策略差异说明**：Windows 侧依赖 7-Zip 自身的路径规范化（穿越名会被截断进目标目录），Android 侧选择「发现不安全成员立即整体拒绝」。两者都不允许写到目标目录之外，但 Android 更严格（宁可不给解）。这是有意为之的取舍，不是不一致缺陷。
 
+**超限口径说明**：三端都不"悄无声息地少解几个文件"。Android/Web 直接失败并给出原因；Windows 端有意不设上限（桌面用户对磁盘有完全控制权），文档已在 README 与 `docs/KNOWN_ISSUES.md` C3 写明。
+
 ## 三、测试与提交对应
 
-| 测试文件 | 覆盖 | 提交 |
-| --- | --- | --- |
-| `windows/tests/test_tar_safety.py` | TAR 路径安全 12 例 | `daac73f`（历史）+ 本轮保持 |
-| `windows/tests/test_volumes.py` | 分卷完整性 8 例 | `ad54df7` |
-| `tools/tests/test_sha256sums.py` | 清单生成/校验 11 例 | `a560e8d` |
-| `tools/tests/test_rar4_samples.py` | RAR4 样本结构 6 例 | `ad2f697` |
-| `android/source/app/src/test/kotlin/.../ArchiveEngineSecurityTest.kt` | 引擎路径安全 7 例 | `ad2f697` |
-| `web/test_core.js` | 格式识别 6 例 | 历史 |
-| `web-wasm/test_probe.js` | WASM 探针 5 例 | 历史 |
+| 测试文件 | 覆盖 | 用例数 | 提交 |
+| --- | --- | --- | --- |
+| `windows/tests/test_tar_safety.py` | TAR 路径安全 | 12 | `daac73f` + 本轮保持 |
+| `windows/tests/test_volumes.py` | 分卷完整性 | 8 | `ad54df7` |
+| `tools/tests/test_sha256sums.py` | 清单生成/校验 | 11 | `a560e8d` |
+| `tools/tests/test_rar4_samples.py` | RAR4 样本结构 | 6 | `ad2f697` |
+| `android/.../engine/ArchiveEngineSecurityTest.kt` | 引擎路径安全 | 7 | `ad2f697` |
+| `android/.../engine/ResourceLimitsTest.kt` | **解压资源上限（C1）** | **10** | `ea55584`（v7） |
+| `web/test_core.js` | 格式识别 + **体积/条目上限（C2）** | 6 + **5** = 11 | 历史 + `54e7c70`（v7） |
+| `web-wasm/test_probe.js` | WASM 探针 | 5 | 历史 + 本轮保持 |
+| 真机（RMX5200 / A16） | ZIP64 65536 条目、200001 条目超限拒绝、声明值撒谎提示 | 3 | `ea55584` 后的构建 |
+
+合计自动化用例：Windows 37 + Android 17 + Web 16 + 工具链 4 套件 = **70 例**（不含真机）。
