@@ -759,16 +759,17 @@ class MainActivity : AppCompatActivity() {
     /**
      * 加密 ZIP 的密码询问。密码只在本次解压中通过既有 pwd 通道交给 Service，
      * 不写入解密本、不落盘、不打日志；校验不通过时保留弹窗重新输入。
+     * notice 非空表示上一次尝试的结论（密码错误等），只换提示文案，界面结构不变。
      */
-    private fun promptZipPassword(f: java.io.File, wrong: Boolean = false) {
+    private fun promptZipPassword(f: java.io.File, notice: String? = null) {
         val input = EditText(this)
         input.hint = "请输入解压密码"
         input.setSingleLine(true)
         input.inputType = android.text.InputType.TYPE_CLASS_TEXT or
             android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        if (wrong) {
-            input.error = "密码不正确"
-            tvLog.text = "密码不正确，请重新输入（尚未开始解压，未写入任何文件）"
+        if (notice != null) {
+            input.error = notice
+            tvLog.text = notice
         }
         AlertDialog.Builder(this)
             .setTitle("🔒 此压缩包已加密")
@@ -786,9 +787,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 tvLog.text = "正在校验密码…"
                 Thread {
-                    val ok = com.example.extractor.engine.ArchiveProbe.verifyZipPassword(f, p)
+                    val r = com.example.extractor.engine.ArchiveProbe.verifyZipPassword(f, p)
                     runOnUiThread {
-                        if (ok) startExtract(p) else promptZipPassword(f, wrong = true)
+                        when (r) {
+                            com.example.extractor.engine.ArchiveProbe.PwdCheck.VERIFIED ->
+                                startExtract(p)
+                            com.example.extractor.engine.ArchiveProbe.PwdCheck.WRONG ->
+                                promptZipPassword(f, notice = "密码不正确")
+                            com.example.extractor.engine.ArchiveProbe.PwdCheck.NOT_ENCRYPTED -> {
+                                tvLog.text = "未发现加密条目，直接开始解压"
+                                startExtract(p)
+                            }
+                            com.example.extractor.engine.ArchiveProbe.PwdCheck.INCOMPLETE ->
+                                tvLog.text = "未能完整读取加密数据，无法确认密码是否正确。请检查压缩包是否完整后重试" +
+                                    "（本次未开始解压，未写入任何文件）"
+                            else ->
+                                tvLog.text = "校验失败：压缩包结构异常或已损坏。请检查后重试" +
+                                    "（本次未开始解压，未写入任何文件）"
+                        }
                     }
                 }.start()
             }
@@ -811,11 +827,20 @@ class MainActivity : AppCompatActivity() {
         // 加密 ZIP：启动前先问密码。只拦截单个 ZIP 文件；目录批量仍按原逻辑用解密本逐个尝试
         if (pwd.isNullOrBlank()) {
             val one = java.io.File(path)
-            if (one.isFile && one.name.lowercase().endsWith(".zip") &&
-                runCatching { com.example.extractor.engine.ArchiveProbe.isEncryptedZip(one) }.getOrDefault(false)
-            ) {
-                promptZipPassword(one)
-                return
+            if (one.isFile && one.name.lowercase().endsWith(".zip")) {
+                when (com.example.extractor.engine.ArchiveProbe.zipEncryption(one)) {
+                    com.example.extractor.engine.ArchiveProbe.ZipEncryption.ENCRYPTED -> {
+                        promptZipPassword(one)
+                        return
+                    }
+                    com.example.extractor.engine.ArchiveProbe.ZipEncryption.UNKNOWN -> {
+                        // 结构读不出来时不能默认“没加密”而直接走普通流程
+                        tvLog.text = "无法读取该压缩包的结构，不能判断是否需要密码。请确认文件已完整下载或没有损坏" +
+                            "（本次未开始解压，未写入任何文件）"
+                        return
+                    }
+                    else -> { }
+                }
             }
         }
         android.util.Log.d("XTR", "startExtract path=$path testDel=$testDelOverride")

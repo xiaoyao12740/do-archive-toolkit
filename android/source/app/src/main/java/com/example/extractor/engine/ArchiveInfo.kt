@@ -163,50 +163,84 @@ object ArchiveProbe {
         return null
     }
 
-    /** 从磁盘文件头部嗅格式名，最多读 300 字节 */
-    /** 轻量判断：是否为加密 ZIP。只看首个非目录条目的加密标志（bit 0 或 AES 方法 99），不读数据 */
-    fun isEncryptedZip(f: File): Boolean {
+    /** ZIP 加密状态三态。UNKNOWN 表示结构读不出来，不得当成“未加密”放行 */
+    enum class ZipEncryption { NONE, ENCRYPTED, UNKNOWN }
+
+    /** 密码校验结论。只有完整读到加密条目末尾才允许返回 VERIFIED */
+    enum class PwdCheck { VERIFIED, WRONG, INCOMPLETE, NOT_ENCRYPTED, ERROR }
+
+    /**
+     * 判断 ZIP 是否加密：遍历全部条目，任一文件条目带加密标记即为加密。
+     * 只看 central directory 的标记，不解压数据。结构读不出来时返回 UNKNOWN（失败关闭）。
+     */
+    fun zipEncryption(f: File): ZipEncryption {
         return try {
-            ZipFile(f, Charsets.UTF_8.name()).use { zip ->
+            val enc = ZipFile(f, Charsets.UTF_8.name()).use { zip ->
+                var found = false
                 val it = zip.entries
                 while (it.hasMoreElements()) {
-                    val e = it.nextElement()
-                    if (e.isDirectory) continue
-                    if (e.generalPurposeBit?.usesEncryption() == true) return true
+                    if (entryIsEncrypted(it.nextElement())) { found = true; break }
                 }
-                false
+                found
             }
+            if (enc) ZipEncryption.ENCRYPTED else ZipEncryption.NONE
         } catch (e: Exception) {
-            false
+            ZipEncryption.UNKNOWN
         }
     }
 
+    /** 兼容旧调用：只回答“是否确认加密”，UNKNOWN 按未确认处理 */
+    fun isEncryptedZip(f: File): Boolean = zipEncryption(f) == ZipEncryption.ENCRYPTED
+
     /**
-     * 用 zip4j 实际解一遍首个文件条目，判断密码是否正确。
-     * AES 包要读完整个条目才会做 MAC 校验，所以这里读到结束或 64 MiB 上限为止；
-     * 仅用于交互式输入后的即时反馈，不落盘、不记录密码。
+     * 条目加密标记的三重判定：通用标志 bit 0（usesEncryption）、压缩方法 99（AES）、
+     * 0x9901 AES 扩展字段。任一成立即视为加密，避免只靠单一标志漏判。
      */
-    fun verifyZipPassword(f: File, pwd: String): Boolean {
-        return try {
-            val z = net.lingala.zip4j.ZipFile(f, pwd.toCharArray())
+    private fun entryIsEncrypted(e: org.apache.commons.compress.archivers.zip.ZipArchiveEntry): Boolean {
+        if (e.isDirectory) return false
+        if (e.generalPurposeBit?.usesEncryption() == true) return true
+        if (e.method == 99) return true
+        return hasAesExtra(e.extra)
+    }
+
+    /**
+     * 用 zip4j 实际解一遍第一个【加密】文件条目，判断密码是否正确。
+     *
+     * 不再取“第一个文件条目”：普通 ZIP 常把未加密的说明文件放在最前，
+     * 拿它验证等于用空密码通过，会把错误密码误判为正确。
+     * AES 条目要读到流末尾才做 MAC 校验，所以这里一直读到 EOF，不设大小截断；
+     * 读到异常中断时返回 INCOMPLETE，绝不当作验证通过。
+     * 不落盘、不打日志、不写解密本。
+     */
+    fun verifyZipPassword(f: File, pwd: String): PwdCheck {
+        val z = try {
+            net.lingala.zip4j.ZipFile(f, pwd.toCharArray())
+        } catch (e: Exception) {
+            return PwdCheck.ERROR
+        }
+        try {
+            val target = try {
+                z.fileHeaders.firstOrNull { !it.isDirectory && it.isEncrypted }
+            } catch (e: Exception) {
+                return PwdCheck.ERROR
+            } ?: return PwdCheck.NOT_ENCRYPTED
+
+            val buf = ByteArray(64 * 1024)
             try {
-                val h = z.fileHeaders.firstOrNull { !it.isDirectory } ?: return false
-                val buf = ByteArray(64 * 1024)
-                var total = 0L
-                z.getInputStream(h).use { ins ->
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > 64L * 1024 * 1024) break
+                z.getInputStream(target).use { ins ->
+                    while (ins.read(buf) != -1) {
+                        // 流式读完，不缓存整包；不为速度提前退出，否则 MAC 校验不成立
                     }
                 }
-                true
-            } finally {
-                z.close()
+            } catch (e: net.lingala.zip4j.exception.ZipException) {
+                val m = (e.message ?: "").lowercase(Locale.US)
+                return if (m.contains("password") || m.contains("mac")) PwdCheck.WRONG else PwdCheck.ERROR
+            } catch (e: Exception) {
+                return PwdCheck.INCOMPLETE
             }
-        } catch (e: Exception) {
-            false
+            return PwdCheck.VERIFIED
+        } finally {
+            try { z.close() } catch (_: Exception) {}
         }
     }
 
