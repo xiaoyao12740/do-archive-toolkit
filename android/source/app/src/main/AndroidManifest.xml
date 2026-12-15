@@ -21,6 +21,12 @@
             android:name=".MainActivity"
             android:exported="true" />
 
+        <!-- 内置路径浏览：绕过系统文件管理器不能选根目录 / Download 的限制 -->
+        <activity
+            android:name=".PathPickerActivity"
+            android:exported="false"
+            android:label="@string/picker_root" />
+
         <!-- 桌面图标 DIY：5 个可切换 launcher 入口（默认 thinker） -->
         <activity-alias
             android:name=".AliasRock"

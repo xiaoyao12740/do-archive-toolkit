@@ -56,6 +56,8 @@ class MainActivity : AppCompatActivity() {
     private var rootPath: String? = null
     /** 选中的 SAF URI：包检测 / 去密码走 SAF 流读写，不依赖“所有文件访问”权限 */
     private var rootUri: android.net.Uri? = null
+    /** 内置浏览选中的真实路径：非空时直接按 File 读写，不再经过 SAF 复制与回写 */
+    private var rootFile: java.io.File? = null
     private val logBuffer = mutableListOf<String>()
     private val maxLogLines = 500
 
@@ -63,7 +65,21 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             rootPath = uriToPath(uri)
             rootUri = uri
+            rootFile = rootPath?.let { java.io.File(it) }
             tvPath.text = rootPath ?: "⚠ 定位不到真实路径：请切到「文件」页，进入 Download 或具体文件夹后再选"
+        }
+    }
+
+    /** 内置浏览回传的绝对路径：直接用 File 读写，不受系统文件管理器的目录限制 */
+    private val pickPath = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            val p = res.data?.getStringExtra("path")
+            if (!p.isNullOrEmpty()) {
+                rootPath = p
+                rootFile = java.io.File(p)
+                rootUri = null
+                tvPath.text = p
+            }
         }
     }
 
@@ -72,6 +88,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             rootPath = uriToPathFile(uri)
             rootUri = uri
+            rootFile = rootPath?.let { java.io.File(it) }
             tvPath.text = rootPath ?: "⚠ 定位不到真实路径：请切到「文件」页，进入 Download 或具体文件夹后再选"
         }
     }
@@ -313,13 +330,14 @@ class MainActivity : AppCompatActivity() {
      * 再逐个出详细报告。全过程只读，临时副本放 cacheDir，结束即清理。
      */
     private fun inspectTarget() {
-        if (rootUri == null) {
+        if (rootUri == null && rootFile == null) {
             appendLog("请先选择要检测的文件或文件夹（已为你打开选择框，选好后再点「包检测」）")
             showPickTargetDialog()
             return
         }
         val label = rootPath?.substringAfterLast('/') ?: "已选内容"
-        val isDir = android.provider.DocumentsContract.isTreeUri(rootUri!!)
+        val isDir = rootUri?.let { android.provider.DocumentsContract.isTreeUri(it) }
+            ?: (rootFile?.isDirectory == true)
         appendLog(if (isDir) "🔍 正在扫描目录：$label …" else "🔍 正在检测：$label …")
         val stamp = System.currentTimeMillis()
         val stageDir = File(cacheDir, "probe_src_$stamp")
@@ -377,7 +395,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 批量去密码入口：先问一次密码，再逐包逐层剥（逻辑与桌面端 unlock 一致） */
     private fun unlockTarget() {
-        if (rootUri == null) {
+        if (rootUri == null && rootFile == null) {
             appendLog("请先选择要去密码的压缩包或文件夹"); return
         }
         val input = EditText(this)
@@ -478,6 +496,43 @@ class MainActivity : AppCompatActivity() {
      *  - 最多取 maxArchives 个，超出的只记数不复制，避免把整目录几十个 G 搬进 cache。
      */
     private fun stageTarget(dstDir: File, onlyArchives: Boolean, maxArchives: Int = Int.MAX_VALUE): List<Staged> {
+        // ① 内置浏览模式：直接按 File 读原文件，不复制到 cache（省空间，GB 级包也能处理）
+        val direct = rootFile
+        if (rootUri == null && direct != null) {
+            val out = mutableListOf<Staged>()
+            var total = 0
+            var archives = 0
+            var skipped = 0
+            val picked = mutableListOf<File>()
+            fun scan(f: File, depth: Int) {
+                if (depth > 6) return
+                if (f.isDirectory) {
+                    val kids = try { f.listFiles() } catch (e: Exception) { null } ?: return
+                    for (k in kids) {
+                        if (k.name.startsWith(".")) continue
+                        scan(k, depth + 1)
+                    }
+                } else {
+                    total++
+                    if (onlyArchives) {
+                        val fmt = try { com.example.extractor.engine.ArchiveProbe.headerOf(f) } catch (e: Exception) { null }
+                        if (fmt == null) return
+                        archives++
+                        if (out.size >= maxArchives) { skipped++; return }
+                    }
+                    val used = out.map { it.name }.toMutableSet()
+                    var safe = f.name
+                    var k = 1
+                    while (!used.add(safe)) { safe = "${k++}_${f.name}" }
+                    out.add(Staged(safe, f, null))
+                    picked.add(f)
+                }
+            }
+            scan(direct, 0)
+            lastScan = ScanStat(total, archives, skipped)
+            return out
+        }
+
         val uri = rootUri ?: return emptyList()
         dstDir.mkdirs()
         val out = mutableListOf<Staged>()
@@ -577,12 +632,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 var msg = r.message
                 if (r.status == com.example.extractor.engine.UnlockEngine.Status.DONE) {
-                    val wrote = s.uri != null && writeBackUri(s.uri, s.local)
+                    // SAF 模式要把结果写回原 URI；内置浏览模式 s.local 就是原文件，引擎已原地替换
+                    val wrote = if (s.uri == null) true else writeBackUri(s.uri, s.local)
                     if (wrote) {
                         done++
-                        msg = "$msg｜已写回原文件"
+                        msg = if (s.uri == null) "$msg｜已原地写入" else "$msg｜已写回原文件"
                     } else {
-                        if (bak.exists() && s.uri != null) writeBackUri(s.uri, bak)
+                        if (bak.exists()) {
+                            if (s.uri != null) writeBackUri(s.uri, bak)
+                            else try { bak.copyTo(s.local, true) } catch (_: Exception) {}
+                        }
                         fail++
                         msg = "$msg｜⚠ 写回原文件失败，已恢复原包"
                     }
@@ -766,24 +825,61 @@ class MainActivity : AppCompatActivity() {
         null
     }
 
-    /** 解压目标：弹窗选择"单个压缩包文件"或"整个目录" */
+    /** 解压目标：系统选择器（文件 / 目录）＋ 内置浏览（压缩包 / 文件夹） */
     private fun showPickTargetDialog() {
-        val items = arrayOf(getString(R.string.pick_target_file), getString(R.string.pick_target_dir))
+        val items = arrayOf(
+            getString(R.string.pick_target_file),
+            getString(R.string.pick_target_dir),
+            getString(R.string.pick_target_browse),
+            getString(R.string.pick_target_browse_dir)
+        )
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle(getString(R.string.pick_target_title))
             .setItems(items) { _, which ->
-                if (which == 0) pickFile.launch(arrayOf("*/*")) else pickDir.launch(null)
+                when (which) {
+                    0 -> pickFile.launch(arrayOf("*/*"))
+                    1 -> pickDir.launch(null)
+                    2 -> launchPathPicker("file")
+                    else -> launchPathPicker("dir")
+                }
             }
             .show()
     }
 
-    /** 压缩源：弹窗选择"单个文件"或"文件夹" */
+    /** 打开内置路径浏览；mode = "file" 选单个压缩包，"dir" 选整个文件夹 */
+    private fun launchPathPicker(mode: String) {
+        val i = Intent(this, PathPickerActivity::class.java).putExtra("mode", mode)
+        pickPath.launch(i)
+    }
+
+    /** 压缩源：内置浏览回传路径（与解压侧共用同一个选择界面） */
+    private val pickPathC = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            val p = res.data?.getStringExtra("path")
+            if (!p.isNullOrEmpty()) {
+                cSourcePath = p
+                cTvSource.text = p
+            }
+        }
+    }
+
+    /** 压缩源：系统选择器（文件 / 文件夹）＋ 内置浏览（文件 / 文件夹） */
     private fun showPickSourceDialog() {
-        val items = arrayOf(getString(R.string.pick_target_file_c), getString(R.string.pick_target_dir_c))
+        val items = arrayOf(
+            getString(R.string.pick_target_file_c),
+            getString(R.string.pick_target_dir_c),
+            getString(R.string.pick_target_browse),
+            getString(R.string.pick_target_browse_dir)
+        )
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle(getString(R.string.pick_target_title))
             .setItems(items) { _, which ->
-                if (which == 0) pickFileC.launch(arrayOf("*/*")) else pickDirC.launch(null)
+                when (which) {
+                    0 -> pickFileC.launch(arrayOf("*/*"))
+                    1 -> pickDirC.launch(null)
+                    2 -> pickPathC.launch(Intent(this, PathPickerActivity::class.java).putExtra("mode", "file"))
+                    else -> pickPathC.launch(Intent(this, PathPickerActivity::class.java).putExtra("mode", "dir"))
+                }
             }
             .show()
     }
