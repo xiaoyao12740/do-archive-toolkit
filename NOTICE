@@ -48,7 +48,8 @@ each governed by its own license terms.
 =====================================================================
 6. junrar
 =====================================================================
-用途：Android 端 rar / rar5 解压。
+用途：Android 端 RAR4 解压（junrar 不实现 RAR5；RAR5 需 libarchive 原生库，
+      当前发布的 APK 未包含任何原生库，因此 RAR5 在 Android 端不可用）。
 授权：UnRAR License（仅解压用途）
 主页：https://github.com/junrar/junrar
 
@@ -72,6 +73,16 @@ each governed by its own license terms.
 用途：Android 端 UI 基础库。
 授权：Apache License 2.0
 主页：https://developer.android.com/jetpack
+
+=====================================================================
+10. fflate
+=====================================================================
+用途：网页版（web/）与 WASM 版（web-wasm/vendor/）的 zip 读写，
+      以单文件形式随仓库分发（_fflate.js）。
+授权：MIT License
+主页：https://github.com/101arrowz/fflate
+说明：随仓库附带的 fflate 为未压缩源码构建，版权归原作者所有；
+      MIT 许可文本见 https://github.com/101arrowz/fflate/blob/master/LICENSE
 
 =====================================================================
 声明
