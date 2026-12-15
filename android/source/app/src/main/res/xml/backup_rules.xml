@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 11 及以下的备份规则（fullBackupContent）。
+  本应用的密码库用 Android Keystore 中的密钥做 AES-GCM 加密，Keystore 密钥不随备份迁移，
+  备份出去的密文在新设备上无法解开，因此不备份任何应用数据。
+-->
+<full-backup-content>
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

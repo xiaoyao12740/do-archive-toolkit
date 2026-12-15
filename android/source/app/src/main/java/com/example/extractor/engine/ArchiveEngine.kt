@@ -233,9 +233,7 @@ object ArchiveEngine {
                     val gz = org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream(base)
                     val gzBuf = java.io.BufferedInputStream(gz)
                     if (isUstar(gzBuf)) {
-                        firstUnsafeTarMember(file, dest, true)?.let {
-                            return Result(false, "包内存在不安全的成员路径，已中止解压：$it")
-                        }
+                        tarPrecheck(file, dest, true)?.let { return it }
                         org.apache.commons.compress.archivers.tar.TarArchiveInputStream(gzBuf).use { tar ->
                             var entry = tar.nextEntry
                             while (entry != null) {
@@ -264,9 +262,7 @@ object ArchiveEngine {
                         Result(true)
                     }
                 } else {
-                    firstUnsafeTarMember(file, dest, false)?.let {
-                        return Result(false, "包内存在不安全的成员路径，已中止解压：$it")
-                    }
+                    tarPrecheck(file, dest, false)?.let { return it }
                     org.apache.commons.compress.archivers.tar.TarArchiveInputStream(base).use { tar ->
                         var entry = tar.nextEntry
                         while (entry != null) {
@@ -388,11 +384,16 @@ object ArchiveEngine {
         if (password != null) {
             val r = extract7zSevenZip(file, dest, password, onProgress)
             if (r.ok) return r
+            // 安全校验失败绝不回退到其它后端（否则等于绕开路径校验再解一次）
+            if (r.reason.startsWith(UNSAFE_PATH_PREFIX)) return r
             // sevenzip 失败（可能密码错）回退 libarchive 上报原因
             return extractNative(file, dest, password, onProgress)
         }
         return extractNative(file, dest, password, onProgress)
     }
+
+    /** 路径安全拒绝的统一前缀，用于阻止失败后回退到其它解压后端 */
+    const val UNSAFE_PATH_PREFIX = "包内存在不安全的成员路径"
 
     /** 用 commons-compress SevenZFile 解加密 7z（纯 Java，支持 AES-256） */
     private fun extract7zSevenZip(file: File, dest: File, password: String, onProgress: ((Int) -> Unit)? = null): Result {
@@ -496,6 +497,8 @@ object ArchiveEngine {
 
     private fun extractRar4(file: File, dest: File): Result {
         return try {
+            // junrar 无法保证成员路径过滤，先预扫；预扫失败即拒绝，不进入解压
+            rarPrecheck(file, dest)?.let { return it }
             dest.mkdirs()
             com.github.junrar.Junrar.extract(file, dest)
             Result(true)
@@ -504,8 +507,12 @@ object ArchiveEngine {
         }
     }
 
-    /** 预扫 tar 成员名：返回第一个不安全成员，null 表示全部安全（先校验、后落地，避免写一半） */
-    private fun firstUnsafeTarMember(file: File, dest: File, gzipped: Boolean): String? {
+    /**
+     * 预扫 tar 成员：全部安全返回 null；发现不安全成员**或预扫本身异常**都返回失败结果。
+     * 失败关闭（fail-closed）：读结构失败一律当不安全处理，不继续写入。
+     */
+    private fun tarPrecheck(file: File, dest: File, gzipped: Boolean): Result? {
+        var unsafeName: String? = null
         return try {
             java.io.BufferedInputStream(java.io.FileInputStream(file)).use { b ->
                 val src: java.io.InputStream =
@@ -515,17 +522,39 @@ object ArchiveEngine {
                 org.apache.commons.compress.archivers.tar.TarArchiveInputStream(src).use { tar ->
                     var e = tar.nextEntry
                     while (e != null) {
-                        if (!isSpecialEntry(e) && safeResolveStrict(dest, e.name) == null) return e.name
+                        if (!isSpecialEntry(e) && safeResolveStrict(dest, e.name) == null) {
+                            unsafeName = e.name
+                            break
+                        }
                         e = tar.nextEntry
+                    }
+                }
+            }
+            if (unsafeName != null) Result(false, "包内存在不安全的成员路径，已中止解压：$unsafeName")
+            else null
+        } catch (ex: Exception) {
+            // 预扫失败不等于安全：直接拒绝，避免结构异常掩盖真实成员名
+            Result(false, "压缩包结构预检失败，已中止解压且未写入任何文件：${ex.message ?: ex.javaClass.simpleName}")
+        }
+    }
+
+    /** 预扫 rar4 成员名（junrar 无内置路径过滤保证，失败一律关闭） */
+    private fun rarPrecheck(file: File, dest: File): Result? {
+        return try {
+            com.github.junrar.Archive(file).use { ar ->
+                val headers = ar.fileHeaders ?: return Result(false, "rar 结构预检失败：读不到文件表，已中止解压")
+                for (h in headers) {
+                    val name = h.fileName ?: continue
+                    if (safeResolveStrict(dest, name) == null) {
+                        return Result(false, "包内存在不安全的成员路径，已中止解压：$name")
                     }
                 }
             }
             null
         } catch (ex: Exception) {
-            null
+            Result(false, "rar 结构预检失败，已中止解压且未写入任何文件：${ex.message ?: ex.javaClass.simpleName}")
         }
     }
-
     /**
      * 严格防路径穿越：把成员名映射到 dest 内，遇到不可信的名字直接拒绝（返回 null）。
      * 拒绝的情况：空名、绝对路径、盘符路径、UNC 路径、含 .. 段、规范化后逃出 dest、含 NUL。

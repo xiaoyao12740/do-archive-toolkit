@@ -678,11 +678,36 @@ def verify_archive(path, password=None):
         return False, str(e)
 
 
+def verify_archive_full(path, password=None):
+    """
+    完整数据校验（对应安全审计 P1-2 复议）：用 7z t 真正读一遍解压数据。
+    `7z l` 只解析目录，数据区损坏或分卷截断时仍可能列出条目，因此删除源文件前必须走 t。
+    """
+    try:
+        cmd = [SEVEN_ZIP, "t", "-y"]
+        if password:
+            cmd.append(f"-p{password}")
+        cmd.append(str(path))
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL)
+        out = (r.stdout or b"").decode("utf-8", "ignore") + (r.stderr or b"").decode("utf-8", "ignore")
+        if r.returncode == 0:
+            n = re.search(r"Files:\s*(\d+)", out)
+            return True, (f"{n.group(1)} 个文件数据校验通过" if n else "数据校验通过")
+        if "Wrong password" in out or "Cannot open encrypted" in out:
+            return False, "密码不正确，无法完成数据校验"
+        if "Missing volume" in out or "Unexpected end" in out:
+            return False, "分卷缺失或数据不完整"
+        return False, f"数据校验失败（退出码 {r.returncode}）"
+    except Exception as e:
+        return False, str(e)
+
+
 def verify_volume_set(first_part, password=None):
     """
     分卷集合独立校验（对应安全审计 P1-2）：
     1) 编号必须从 .001 起连续、无缺口；
-    2) 用 7-Zip 以第一片为入口读整个集合，缺卷/损坏/口令不符都会失败。
+    2) 用 7-Zip 以第一片为入口做完整数据测试（t），缺卷/损坏/口令不符都会失败。
     返回 (ok, 说明)。只有 ok 为真才允许执行 del_after 删除源文件。
     """
     first_part = Path(first_part)
@@ -700,9 +725,9 @@ def verify_volume_set(first_part, password=None):
     nums.sort()
     if nums != list(range(1, len(nums) + 1)):
         return False, f"分卷编号不连续：{nums}"
-    ok, detail = verify_archive(first_part, password)
+    ok, detail = verify_archive_full(first_part, password)
     if not ok:
-        return False, f"分卷集合无法完整读取（{detail}）"
+        return False, f"分卷集合数据测试未通过（{detail}）"
     return True, f"{len(nums)} 片连续，{detail}"
 
 
@@ -779,7 +804,7 @@ def run_compress(sources, out_path, fmt="7z", password=None, volume=None,
             if not tmp.is_file() or tmp.stat().st_size == 0:
                 log("产物为空，已丢弃")
                 return False
-            ok_v, detail = verify_archive(tmp, password)
+            ok_v, detail = verify_archive_full(tmp, password)
             if not ok_v:
                 log(f"产物校验失败（{detail}），已丢弃临时文件")
                 return False
