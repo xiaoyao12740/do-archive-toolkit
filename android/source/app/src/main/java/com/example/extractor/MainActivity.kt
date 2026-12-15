@@ -54,7 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var testDelOverride: Boolean? = null
     private val tierButtons = mutableMapOf<String, Button>()
     private var rootPath: String? = null
-    /** 选中的 SAF URI：包体检 / 去密码走 SAF 流读写，不依赖“所有文件访问”权限 */
+    /** 选中的 SAF URI：包检测 / 去密码走 SAF 流读写，不依赖“所有文件访问”权限 */
     private var rootUri: android.net.Uri? = null
     private val logBuffer = mutableListOf<String>()
     private val maxLogLines = 500
@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             rootPath = uriToPath(uri)
             rootUri = uri
-            tvPath.text = rootPath ?: "无法解析路径"
+            tvPath.text = rootPath ?: "⚠ 定位不到真实路径：请切到「文件」页，进入 Download 或具体文件夹后再选"
         }
     }
 
@@ -72,7 +72,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             rootPath = uriToPathFile(uri)
             rootUri = uri
-            tvPath.text = rootPath ?: "无法解析路径"
+            tvPath.text = rootPath ?: "⚠ 定位不到真实路径：请切到「文件」页，进入 Download 或具体文件夹后再选"
         }
     }
 
@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private val pickDirC = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             cSourcePath = uriToPath(uri)
-            cTvSource.text = cSourcePath ?: "无法解析路径"
+            cTvSource.text = cSourcePath ?: "⚠ 定位不到真实路径：请切到「文件」页，进入 Download 或具体文件夹后再选"
         }
     }
 
@@ -105,7 +105,7 @@ class MainActivity : AppCompatActivity() {
     private val pickFileC = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             cSourcePath = uriToPathFile(uri)
-            cTvSource.text = cSourcePath ?: "无法解析路径"
+            cTvSource.text = cSourcePath ?: "⚠ 定位不到真实路径：请切到「文件」页，进入 Download 或具体文件夹后再选"
         }
     }
 
@@ -308,34 +308,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 包体检 / 嵌套树（D1/D2）：
-     * 选中的是文件 → 直接体检；是目录 → 体检该目录下最多 20 个可识别压缩包。
-     * 全过程只读，临时解压在 cacheDir 内进行，结束即清理。
+     * 包检测 / 嵌套树（D1/D2）：
+     * 选中的是文件 → 直接检测；是目录 → 先把目录扫一遍，列出"哪些是压缩包"，
+     * 再逐个出详细报告。全过程只读，临时副本放 cacheDir，结束即清理。
      */
     private fun inspectTarget() {
         if (rootUri == null) {
-            appendLog("请先选择要体检的文件或文件夹"); return
+            appendLog("请先选择要检测的文件或文件夹（已为你打开选择框，选好后再点「包检测」）")
+            showPickTargetDialog()
+            return
         }
         val label = rootPath?.substringAfterLast('/') ?: "已选内容"
-        appendLog("🔍 正在体检：$label …")
+        val isDir = android.provider.DocumentsContract.isTreeUri(rootUri!!)
+        appendLog(if (isDir) "🔍 正在扫描目录：$label …" else "🔍 正在检测：$label …")
         val stamp = System.currentTimeMillis()
         val stageDir = File(cacheDir, "probe_src_$stamp")
+        val limit = if (isDir) 20 else 1
         Thread {
             val sb = StringBuilder()
             val staged = try {
-                stageTarget(stageDir, true)
+                stageTarget(stageDir, true, limit)
             } catch (e: Exception) { emptyList<Staged>() }
+            val scan = lastScan
             if (staged.isEmpty()) {
-                runOnUiThread { appendLog("没读到可识别的压缩包（可换一个目录，或直接选单个文件）") }
                 stageDir.deleteRecursively()
+                runOnUiThread {
+                    appendLog(
+                        if (isDir) "这个目录里没找到压缩包（已扫 ${scan.total} 个文件，按文件头和后缀都试过）"
+                        else "这个文件不是压缩包，或者格式暂不支持"
+                    )
+                }
                 return@Thread
             }
+            // ① 先给清单：目录里哪些是压缩包
+            if (isDir) {
+                sb.appendLine("📂 $label")
+                sb.appendLine("共扫描 ${scan.total} 个文件，其中 ${scan.archives} 个是压缩包" +
+                    (if (scan.skipped > 0) "（只检测前 ${staged.size} 个，另有 ${scan.skipped} 个未处理）" else ""))
+                staged.forEachIndexed { i, s ->
+                    val line = try { com.example.extractor.engine.ArchiveProbe.oneLine(s.local) }
+                               catch (e: Exception) { "读取失败：${e.message}" }
+                    sb.appendLine("  ${i + 1}. ${s.name}  —  $line")
+                }
+                sb.appendLine()
+                sb.appendLine("—— 以下逐个检测 ——")
+                sb.appendLine()
+            }
+            // ② 再逐个出详细报告
             for ((i, s) in staged.withIndex()) {
                 val temp = File(cacheDir, "probe_${stamp}_$i")
                 try {
                     sb.append(com.example.extractor.engine.ArchiveProbe.report(s.local, temp))
                 } catch (e: Exception) {
-                    sb.appendLine("${s.name} 体检失败：${e.message}")
+                    sb.appendLine("${s.name} 检测失败：${e.message}")
                 }
                 sb.appendLine()
                 temp.deleteRecursively()
@@ -383,11 +408,35 @@ class MainActivity : AppCompatActivity() {
     // 统一做法：先把选中的内容复制到 cache 作为工作副本，处理完再用输出流写回原 URI。
 
     private data class Staged(val name: String, val local: File, val uri: android.net.Uri?)
+    /** 一次目录扫描的统计：总文件数 / 判定为压缩包的数 / 因上限被跳过的数 */
+    private data class ScanStat(val total: Int = 0, val archives: Int = 0, val skipped: Int = 0)
+    private var lastScan = ScanStat()
     private val archiveExts = listOf("zip", "7z", "tar", "gz", "tgz", "bz2", "tbz", "lz4", "rar", "xz")
 
     private fun isArchiveName(n: String): Boolean {
         val ln = n.lowercase()
         return archiveExts.any { ln.endsWith(".$it") }
+    }
+
+    /**
+     * 只读前 300 字节嗅格式，用来抓"后缀不起眼、内容其实是压缩包"的文件。
+     * 手机相册/QQ 接收目录里这种文件很常见（比如 xxx.jpg 其实是 zip）。
+     */
+    private fun sniffUrlish(uri: android.net.Uri): String? {
+        return try {
+            contentResolver.openInputStream(uri)?.use { ins ->
+                val buf = ByteArray(300)
+                var n = 0
+                while (n < buf.size) {
+                    val r = ins.read(buf, n, buf.size - n)
+                    if (r <= 0) break
+                    n += r
+                }
+                com.example.extractor.engine.ArchiveProbe.sniffHead(if (n == buf.size) buf else buf.copyOf(n))
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun queryDocName(uri: android.net.Uri): String? = try {
@@ -420,14 +469,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 把选中内容复制到 dstDir；onlyArchives=目录场景只挑压缩包，省空间省时间 */
-    private fun stageTarget(dstDir: File, onlyArchives: Boolean): List<Staged> {
+    /**
+     * 把选中内容复制到 dstDir。
+     *
+     * onlyArchives=true 时：
+     *  - 后缀像压缩包的直接算候选；
+     *  - 后缀不像的，读前 300 字节嗅一遍，命中也算候选（"jpg 其实是 zip"这类）；
+     *  - 最多取 maxArchives 个，超出的只记数不复制，避免把整目录几十个 G 搬进 cache。
+     */
+    private fun stageTarget(dstDir: File, onlyArchives: Boolean, maxArchives: Int = Int.MAX_VALUE): List<Staged> {
         val uri = rootUri ?: return emptyList()
         dstDir.mkdirs()
         val out = mutableListOf<Staged>()
         val used = mutableSetOf<String>()
+        var total = 0
+        var archives = 0
+        var skipped = 0
         fun copyOne(docUri: android.net.Uri, name: String) {
-            if (onlyArchives && !isArchiveName(name)) return
+            total++
+            if (onlyArchives) {
+                val byName = isArchiveName(name)
+                if (!byName && sniffUrlish(docUri) == null) return
+                archives++
+                if (out.size >= maxArchives) { skipped++; return }
+            }
             var safe = name.replace('/', '_')
             var k = 1
             while (!used.add(safe)) { safe = "${k++}_$name" }
@@ -450,6 +515,7 @@ class MainActivity : AppCompatActivity() {
                 copyOne(uri, queryDocName(uri) ?: "selected.bin")
             }
         } catch (e: Exception) { }
+        lastScan = ScanStat(total, archives, skipped)
         return out
     }
 
@@ -634,7 +700,7 @@ class MainActivity : AppCompatActivity() {
     private fun startExtract(pwd: String? = null) {
         val path = rootPath
         if (path.isNullOrEmpty()) {
-            tvLog.text = "请先选择解压目录"
+            tvLog.text = "请先选择解压目标（若从「最近」选的包定位不到路径，请切到「文件」页进入具体文件夹再选）"
             return
         }
         if (!ensureStoragePermission()) {
@@ -653,37 +719,51 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
     }
 
-    /** SAF 树 Uri 转真实路径（支持内部存储） */
+    /** SAF 树 Uri 转真实路径（内部存储 + SD 卡卷都按卷名拼） */
     private fun uriToPath(uri: Uri): String? {
         return try {
-            val docId = DocumentsContract.getTreeDocumentId(uri)
-            val split = docId.split(":")
-            val sub = if (split.size > 1) split[1] else split[0]
-            val base = if (sub.startsWith("primary")) {
-                "/storage/emulated/0/" + sub.removePrefix("primary:")
-            } else {
-                "/storage/emulated/0/$sub"
-            }
-            base
+            docIdToPath(DocumentsContract.getTreeDocumentId(uri))
         } catch (e: Exception) {
             null
         }
     }
 
-    /** SAF 单文档 Uri 转真实路径（如 primary:Download/a.zip → /storage/emulated/0/Download/a.zip） */
+    /** SAF 单文档 Uri 转真实路径；兼容「最近」页面的 MediaStore id（msf:12345）与 raw: 绝对路径 */
     private fun uriToPathFile(uri: Uri): String? {
-        return try {
-            val docId = DocumentsContract.getDocumentId(uri)
-            val split = docId.split(":")
-            val sub = if (split.size > 1) split[1] else split[0]
-            if (sub.startsWith("primary")) {
-                "/storage/emulated/0/" + sub.removePrefix("primary:")
-            } else {
-                "/storage/emulated/0/$sub"
-            }
+        val docId = try {
+            DocumentsContract.getDocumentId(uri)
         } catch (e: Exception) {
-            null
+            return null
         }
+        // 形态 1：raw:/storage/emulated/0/Download/a.zip
+        if (docId.startsWith("raw:")) return docId.removePrefix("raw:")
+        // 形态 2：「最近」列表给的 msf:59105（MediaStore 的 file id），树上拼不出路径，只能反查 _data
+        val msHit = listOf("msf:", "image:", "video:", "audio:", "document:")
+            .firstOrNull { docId.startsWith(it) }
+        if (msHit != null) return mediaStorePath(docId.removePrefix(msHit))
+        // 形态 3：primary:Download/a.zip / 1201-3307:DCIM/b.zip
+        return docIdToPath(docId)
+    }
+
+    /** documentId → 真实路径；按卷名映射（primary→内部存储，其它→/storage/<卷名>），不存在返回 null */
+    private fun docIdToPath(docId: String): String? {
+        val idx = docId.indexOf(':')
+        val vol = if (idx > 0) docId.substring(0, idx) else "primary"
+        val rel = if (idx > 0) docId.substring(idx + 1) else docId
+        val root = if (vol == "primary") "/storage/emulated/0" else "/storage/$vol"
+        val p = if (rel.isEmpty()) root else "$root/$rel"
+        return if (java.io.File(p).exists()) p else null
+    }
+
+    /** MediaStore file id → 真实路径（_data）；查不到返回 null */
+    private fun mediaStorePath(id: String): String? = try {
+        contentResolver.query(
+            android.provider.MediaStore.Files.getContentUri("external"),
+            arrayOf(android.provider.MediaStore.MediaColumns.DATA),
+            "_id=?", arrayOf(id), null
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    } catch (e: Exception) {
+        null
     }
 
     /** 解压目标：弹窗选择"单个压缩包文件"或"整个目录" */

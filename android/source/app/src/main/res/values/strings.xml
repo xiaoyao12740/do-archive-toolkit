@@ -7,7 +7,7 @@
     <string name="btn_choose_dir">选择压缩包 / 目录</string>
     <string name="tv_no_dir">未选择</string>
     <string name="btn_start_extract">开始解压</string>
-    <string name="btn_inspect">🔍 包体检</string>
+    <string name="btn_inspect">🔍 包检测</string>
     <string name="btn_unlock">🔓 去密码</string>
     <string name="sec_schedule">② 工作调度</string>
     <string name="tier_label">占用运存 / 并发档位</string>

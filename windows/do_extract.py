@@ -38,7 +38,7 @@ import argparse
 from pathlib import Path
 from collections import deque
 
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.2.0"
 
 # Windows 控制台默认代码页是 GBK，输出 emoji 会抛 UnicodeEncodeError 把程序打断。
 # 统一按 UTF-8 输出，遇到目标编码不支持的字符降级成替代符，绝不因为打印而失败。
@@ -723,7 +723,7 @@ def auto_output(sources, fmt):
 
 
 # =====================================================
-# 包体检 / 嵌套树 / 压缩率对比（D1 / D2 / D3）
+# 包检测 / 嵌套树 / 压缩率对比（D1 / D2 / D3）
 # =====================================================
 EXT_HINT = {
     ".zip": "zip", ".7z": "7z", ".rar": "rar", ".tar": "tar", ".gz": "gzip",
@@ -823,7 +823,7 @@ def volume_state(path):
 
 
 def inspect_one(f):
-    """对单个文件做体检，返回结构化结果（D1）"""
+    """对单个文件做检测，返回结构化结果（D1）"""
     f = Path(f)
     real = detect_header(f)
     ext = f.suffix.lower()
@@ -865,7 +865,7 @@ def inspect_one(f):
 
 
 def advice_for(res):
-    """按体检结果给出"该怎么办"的一句话建议"""
+    """按检测结果给出"该怎么办"的一句话建议"""
     if not res["real_format"]:
         if res["size"] == 0:
             return "空文件（0 字节）"
@@ -878,7 +878,7 @@ def advice_for(res):
         else:
             tips.append(f"分卷完整（{v['count']} 片），从 {v['first']} 开始解")
     if res["error"] and "密码" in (res["error"] or ""):
-        tips.append("需要密码，或整包加密了文件名（7z -mhe=on 会这样）")
+        tips.append("需要密码（或整包加密了文件名，7z -mhe=on 就是这种）；知道密码就用 `unlock` 批量去密码")
     if res["encrypted"]:
         tips.append("含加密条目，需要密码")
     if res["ratio"] and res["ratio"] > 200:
@@ -890,6 +890,18 @@ def advice_for(res):
     return "；".join(tips)
 
 
+def quick_line(q):
+    """清单用的一行摘要：真实格式 + 后缀是否相符 + 大小（不读内部条目，快）"""
+    fmt = detect_header(q)
+    ext = q.suffix.lower().lstrip(".")
+    expect = {"tgz": "gz", "tbz": "bz2", "tbz2": "bz2"}.get(ext, ext)
+    arch_exts = {"zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "lz4"}
+    warn = ""
+    if fmt and expect in arch_exts and expect != fmt:
+        warn = f"  ⚠ 后缀是 .{ext}，内容其实是 {fmt}"
+    return f"{fmt or '未知'}{warn}  ·  {human(q.stat().st_size)}"
+
+
 def cmd_inspect(targets, as_json=False):
     report, ok_any = [], False
     for t in targets:
@@ -897,9 +909,31 @@ def cmd_inspect(targets, as_json=False):
         if not p.exists():
             log(f"路径不存在：{p}")
             continue
-        files = [p] if p.is_file() else [
-            q for q in sorted(p.rglob("*")) if q.is_file() and detect_header(q)
-        ][:20]
+        if p.is_file():
+            files = [p]
+            total_files = 1
+            candidates = [p]
+        else:
+            all_files = [q for q in sorted(p.rglob("*")) if q.is_file()]
+            total_files = len(all_files)
+            candidates = [q for q in all_files if detect_header(q)]
+            files = candidates[:20]
+        # 目录场景先给「哪些是压缩包」的清单，和安卓端保持一致
+        if not p.is_file() and not as_json:
+            print("=" * 60)
+            print(f"📂 目录：{p}")
+            more = f"（只检测前 {len(files)} 个，另有 {len(candidates) - len(files)} 个未处理）" \
+                if len(candidates) > len(files) else ""
+            print(f"   共扫描 {total_files} 个文件，其中 {len(candidates)} 个是压缩包{more}")
+            if not candidates:
+                print("   这个目录里没找到压缩包（后缀和文件头都试过了）")
+                print()
+            for i, q in enumerate(files, 1):
+                print(f"   {i}. {q.name}  —  {quick_line(q)}")
+            if candidates:
+                print()
+                print("—— 以下逐个检测 ——")
+                print()
         for f in files:
             r = inspect_one(f)
             report.append(r)
@@ -1505,7 +1539,7 @@ def cli(argv):
     """B1/B2/B3/B4/B5：子命令 + 固定退出码 + JSON + stdin 密码 + 预估"""
     global DELETE_AFTER, LANG, QUIET, JSON_MODE
     ap = argparse.ArgumentParser(        prog="do压缩包",
-        description="do Archive Toolkit for Windows — 解压 / 压缩 / 体检 / 嵌套树 / 压缩率对比")
+        description="do Archive Toolkit for Windows — 解压 / 压缩 / 检测 / 嵌套树 / 压缩率对比")
     ap.add_argument("--version", action="version", version=f"do压缩包 {APP_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1529,7 +1563,7 @@ def cli(argv):
     pc.add_argument("--dry-run", action="store_true")
     _add_common(pc)
 
-    pi = sub.add_parser("inspect", help="包体检：真实格式 / 是否改过后缀 / 加密 / 分卷缺片")
+    pi = sub.add_parser("inspect", help="包检测：真实格式 / 是否改过后缀 / 加密 / 分卷缺片")
     pi.add_argument("targets", nargs="+")
     _add_common(pi)
 

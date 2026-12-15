@@ -99,7 +99,7 @@
     }
     if (kind === "tar") return { kind: "tar", files: untar(u8) };
     if (kind === "7z") {
-      throw new Error("这是 7z 包（后缀可能被改过）。网页版暂不支持 7z，请用客户端；客户端的「包体检」能直接看出真实格式");
+      throw new Error("这是 7z 包（后缀可能被改过）。网页版暂不支持 7z，请用客户端；客户端的「包检测」能直接看出真实格式");
     }
     if (kind === "rar") {
       throw new Error("这是 rar 包（后缀可能被改过）。网页版暂不支持 rar，请用客户端解压");

@@ -265,7 +265,13 @@ class ExtractService : Service() {
                     keptReason = "已保留原包（解压不完整：$integrity）"
                 }
             }
-        } else fail.incrementAndGet()
+        } else {
+            fail.incrementAndGet()
+            // 失败（含 A3 极端包预检拒绝）不留空目录，避免用户以为"解出了东西"
+            try {
+                if (dest.exists() && dest.listFiles()?.isEmpty() != false) dest.deleteRecursively()
+            } catch (_: Exception) {}
+        }
         val d = done.incrementAndGet()
         ExtractService.shareOk = ok.get()
         ExtractService.shareFail = fail.get()
@@ -303,6 +309,11 @@ class ExtractService : Service() {
                     chain.add("⚠第${depth + 1}层不完整（${g.text}），该层包已保留")
                 }
                 nestedExtract(d, passwords, delSource, depth + 1, chain)
+            } else {
+                // 内层失败也不留空目录
+                try {
+                    if (d.exists() && d.listFiles()?.isEmpty() != false) d.deleteRecursively()
+                } catch (_: Exception) {}
             }
         }
     }

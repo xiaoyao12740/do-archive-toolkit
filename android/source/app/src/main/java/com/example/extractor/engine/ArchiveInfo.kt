@@ -6,7 +6,7 @@ import java.io.File
 import java.util.Locale
 
 /**
- * 包体检 / 嵌套树 / 解压后大小预估。
+ * 包检测 / 嵌套树 / 解压后大小预估。
  *
  * 设计原则：
  *  - 只读：不修改、不移动用户任何文件；嵌套树在 cacheDir 的临时目录里做，做完清理。
@@ -142,6 +142,59 @@ object ArchiveProbe {
 
     // ---------------- 元数据 ----------------
 
+    /**
+     * 只看文件头判断格式名（不落盘、不复制整包）。
+     *
+     * 用途：目录扫描时，一个叫 photo.jpg 的文件也可能是 zip，
+     * 只按后缀筛会漏；先读前 300 字节嗅一遍，成本几乎为 0。
+     * 返回 null 表示不是已知压缩格式。gz/xz 也认，但它们在安卓端不可解，清单里会标注。
+     */
+    fun sniffHead(head: ByteArray): String? {
+        fun b(i: Int) = if (i < head.size) head[i].toInt() and 0xFF else -1
+        if (head.size < 4) return null
+        if (b(0) == 0x50 && b(1) == 0x4B) return "zip"
+        if (b(0) == 0x37 && b(1) == 0x7A && b(2) == 0xBC && b(3) == 0xAF) return "7z"
+        if (b(0) == 0x52 && b(1) == 0x61 && b(2) == 0x72 && b(3) == 0x21) return "rar"
+        if (b(0) == 0x1F && b(1) == 0x8B) return "gz"
+        if (b(0) == 0xFD && b(1) == 0x37 && b(2) == 0x7A && b(3) == 0x58) return "xz"
+        if (b(0) == 0x42 && b(1) == 0x5A && b(2) == 0x68) return "bz2"
+        if (b(0) == 0x04 && b(1) == 0x22 && b(2) == 0x4D && b(3) == 0x18) return "lz4"
+        if (head.size > 262 && String(head, 257, 5, Charsets.US_ASCII) == "ustar") return "tar"
+        return null
+    }
+
+    /** 从磁盘文件头部嗅格式名，最多读 300 字节 */
+    fun headerOf(f: File): String? = try {
+        val buf = ByteArray(300)
+        var n = 0
+        java.io.BufferedInputStream(java.io.FileInputStream(f)).use { ins ->
+            while (n < buf.size) {
+                val r = ins.read(buf, n, buf.size - n)
+                if (r <= 0) break
+                n += r
+            }
+        }
+        sniffHead(if (n == buf.size) buf else buf.copyOf(n))
+    } catch (e: Exception) {
+        null
+    }
+
+    /** 清单用的一行摘要：真实格式 + 后缀是否相符 + 大小 */
+    fun oneLine(f: File): String {
+        val meta = try { probe(f) } catch (e: Exception) {
+            Meta(ArchiveEngine.Format.UNKNOWN, "未知", note = e.message ?: "")
+        }
+        val head = headerOf(f)
+        val realName = if (meta.format == ArchiveEngine.Format.UNKNOWN && head != null) {
+            "$head（暂不支持解压）"
+        } else meta.formatName
+        val n = checkName(f, meta.format)
+        val warn = if (n.mismatch && head != null) "  ⚠ 后缀是 .${n.ext}，内容其实是 $head" else ""
+        val enc = if (meta.encrypted == true) "  🔒 ${meta.encryptKind ?: "加密"}" else ""
+        val cnt = if (meta.files >= 0) "  ${meta.files} 个文件" else ""
+        return "$realName$warn$enc$cnt  ·  ${fmtSize(f.length())}"
+    }
+
     fun probe(f: File): Meta {
         if (!f.isFile) return Meta(ArchiveEngine.Format.UNKNOWN, "不是文件")
         val fmt = ArchiveEngine.detectFormat(f)
@@ -239,7 +292,7 @@ object ArchiveProbe {
             dir.mkdirs()
             val r = ArchiveEngine.extract(cur, dir, null)
             out.add(TreeLayer(depth, cur.name, formatName(cur, fmt), r.ok,
-                if (r.ok) "" else (r.reason.ifBlank { "需要密码或格式不支持" })))
+                if (r.ok) "" else humanize(r.reason)))
             if (!r.ok) break
             val next = findInnerArchive(dir)
             if (next == null) break
@@ -247,6 +300,24 @@ object ArchiveProbe {
             depth++
         }
         return out
+    }
+
+    /** 把各解压引擎抛出的英文异常翻成用户能照做的一句话 */
+    private fun humanize(r: String): String {
+        val raw = r.trim()
+        if (raw.isEmpty()) return "需要密码或格式不支持"
+        val s = raw.lowercase()
+        return when {
+            s.contains("password") || s.contains("encrypt") ->
+                "这一层带密码，先用「🔓 去密码」输入密码解开它，再回来检测"
+            s.contains("no such file") || s.contains("file not found") ->
+                "文件不存在或已被移动（分卷缺片时也会这样）"
+            s.contains("corrupt") || s.contains("unexpected end") || s.contains("crc") ->
+                "数据不完整或已损坏（可能没下载完，或分卷缺片）"
+            s.contains("unsupported") || s.contains("not implemented") || s.contains("invalid") ->
+                "这一层的格式暂不支持解压，或结构异常"
+            else -> raw
+        }
     }
 
     /** 在解出的目录里找"唯一一个"内层压缩包（多个则不猜，停止钻取） */
@@ -266,7 +337,7 @@ object ArchiveProbe {
         val sb = StringBuilder()
         val meta = probe(f)
         val nameChk = checkName(f, meta.format)
-        sb.appendLine("📋 包体检报告")
+        sb.appendLine("📋 包检测报告")
         sb.appendLine("文件：${f.name}")
         sb.appendLine("大小：${fmtSize(f.length())}（${f.length()} 字节）")
         sb.appendLine("真实格式：${meta.formatName}")

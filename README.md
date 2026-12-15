@@ -29,7 +29,7 @@
 |---|---|---|
 | 🖥️ **Windows 电脑**（最省事） | [**doArchive-Windows-portable.zip**](../../releases/latest/download/doArchive-Windows-portable.zip) | 免安装整包：解压即用，已含 7-Zip / lz4 |
 | 🖥️ Windows（只要单文件） | [**doArchive.exe**](../../releases/latest/download/doArchive.exe) | 单可执行文件，放在任意目录运行 |
-| 📱 **安卓手机**（Android 14–17） | [**doArchive-Android-v1.5.0.apk**](../../releases/latest/download/doArchive-Android-v1.5.0.apk) | 安装包，允许"未知来源"后直接安装 |
+| 📱 **安卓手机**（Android 14–17） | [**doArchive-Android-v5.2.0.apk**](../../releases/latest/download/doArchive-Android-v5.2.0.apk) | 安装包，允许"未知来源"后直接安装 |
 | 🌐 **什么也不想装** | [**网页版（免安装）**](https://xiaoyao12740.github.io/do-archive-toolkit/web/) | 拖进浏览器就能看内容、拿文件；文件不上传、不联网 |
 
 - Windows 装好后：解压整包 → 双击 `解压.bat` / `压缩.bat`，或直接运行 `doArchive.exe`；也可把压缩包**拖到 bat 上**。
@@ -71,7 +71,7 @@
 - **三种形态任选**：绿色 `.exe`（免装 Python）、`.bat + .py`（可读源码）、`.ps1`（PowerShell）
 - 自带绿色版 **7-Zip** 与 **lz4**，多数机器解压即用、零配置
 
-### 📱 Android 端（v1.5.0，见 `android/`）
+### 📱 Android 端（v5.2.0，见 `android/`）
 - 批量解压 / 压缩、加密 zip(AES-256)/7z、分卷、套娃、密码本（加密本 / 解密本）
 - 12 种主题全页面联动（含夜间黑、护眼、自定义背景 / 字体色）
 - 工作调度低 / 中 / 高 / 自动 / 自定义并发
@@ -93,7 +93,7 @@
 > [`docs/WINDOWS_使用教程.md`](./docs/WINDOWS_使用教程.md)（含图解 / with screenshots）。
 
 ### Android
-1. 把 [`android/do压缩包_v1.5.0.apk`](./android/do压缩包_v1.5.0.apk) 传到手机，允许"安装未知来源应用"后安装；
+1. 把 [`android/do压缩包_v5.2.0.apk`](./android/do压缩包_v5.2.0.apk) 传到手机，允许"安装未知来源应用"后安装；
 2. 覆盖安装会保留已保存的密码与设置，无需重输。
 3. 图文步骤、Android 14–17 权限说明见 [`docs/ANDROID_使用教程.md`](./docs/ANDROID_使用教程.md)。
 
@@ -112,7 +112,7 @@ V5/
 │  ├─ do.ps1                    PowerShell 版
 │  └─ tools/                     自带绿色 7-Zip 与 lz4
 ├─ android/                     Android 端
-│  ├─ do压缩包_v1.5.0.apk         安装包
+│  ├─ do压缩包_v5.2.0.apk         安装包
 │  └─ source/                   可编译的 Android Studio 工程源码
 ├─ docs/                        图文教程 / 构筑环境 / 实测报告 / 第三方下载
 └─ assets/                      README 用图
