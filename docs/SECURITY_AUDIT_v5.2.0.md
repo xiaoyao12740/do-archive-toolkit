@@ -149,3 +149,107 @@
 - TAR 之外的恶意样本（7z、rar、分卷）尚无独立恶意用例，当前结论基于代码路径审查。
 - Android 侧无单元测试工程，`safeResolveStrict` 的边界覆盖依赖真机用例，回归成本较高。
 - 本轮未发布新 Release；上述改动仅在 `main` 分支与本地构建中。
+
+---
+
+# 第二轮整改（用户复核后）
+
+- 提交：`962fe8e`
+- 复核提出的 6 类缺口逐项处理如下，结论口径仍为 PASS / FAIL / BLOCKED / NOT TESTED。
+
+## 一、签名口令轮换
+
+| 子项 | 结论 | 证据 |
+| --- | --- | --- |
+| 项目目录外备份 | PASS | `D:\AndroidDev\keystore_backup_20261215_210839\xiaoyao12740-release.jks`（2772 字节） |
+| 密钥库格式确认 | PASS | 文件头 `30 82 0A D0`（DER SEQUENCE）→ **PKCS12**，不是 JKS |
+| 选择与格式匹配的轮换方式 | PASS（方案已定） | PKCS12 不支持 store/key 口令分离，轮换只用 `keytool -storepasswd`，**不执行** `-keypasswd`（对 PKCS12 会报 "Different store and key passwords not supported"） |
+| 交互式口令输入、不出现在聊天/日志/报告 | PASS（脚本就绪） | `android/source/rotate-keystore-password.ps1`：`Read-Host -AsSecureString` 读取，经 `-storepass:env` / `-new:env` 传给 keytool，脚本仅输出指纹与路径 |
+| 实际执行轮换 | **BLOCKED** | 口令必须由本人在终端输入，Agent 不代为设定。脚本尚未运行 |
+| 指纹一致性复验 | **BLOCKED** | 依赖上一步。轮换前基准为 `Signer #1 certificate SHA-256 digest: 380c20c6469cb65f967fdebfb5c6ca6ee39d2bdff0bcc80ef8857f1494b56f77` |
+| 覆盖安装复验 | **BLOCKED** | 同上 |
+| 上传凭据 / 改历史 / 强推 | PASS（未执行） | 本轮无任何 JKS、口令文件入库，无 `push --force`，无历史重写 |
+
+## 二、Android GZIP 恶意文件名（原 NOT TESTED → 已补）
+
+样本用 zlib 手工构造，GZIP 头 FNAME 字段可控：
+
+- `evil.gz`：FNAME = `../../evil.txt`
+- `good.gz`：FNAME = `hello.txt`
+
+| 用例 | 结论 | 证据（真机 R11s / Android 11） |
+| --- | --- | --- |
+| 恶意 GZIP 被拒绝 | PASS | 界面：`完成：成功 0 / 失败 1`，日志 `✘ 失败: evil.gz – 包内记录的文件名不安全，已中止解…` |
+| 目录之外无任何写入 | PASS | `ls /sdcard/Download/evil.txt` → `No such file or directory`；`sec_test` 下未生成 `evil` 目录；上一级 `Download` 仅原有 4 项 |
+| 正常 GZIP 文件名恢复 | PASS | 解出 `sec_test/good/hello.txt`，内容 `normal gzip content`，与头部 FNAME 一致 |
+
+## 三、预检失败关闭与禁止回退
+
+| 子项 | 结论 | 实现 |
+| --- | --- | --- |
+| tarPrecheck 失败关闭 | PASS | 原 `firstUnsafeTarMember()` 在 catch 中 `return null`（把扫描失败当安全）已删除；新 `tarPrecheck()` 异常时返回 `Result(false, "压缩包结构预检失败，已中止解压且未写入任何文件：…")` |
+| 加密 7z 的 SecurityException 不回退 | PASS | 新增 `UNSAFE_PATH_PREFIX` 常量；`extractSevenz()` 在 `reason.startsWith(UNSAFE_PATH_PREFIX)` 时直接返回，不再调用 `extractNative()` |
+| ZIP 加密分支不回退 | PASS | 单独的 `catch (e: SecurityException)` 分支直接返回失败，不进入 libarchive 回退 |
+| 其他后端失败行为 | PASS | `extract7zPlain`、TAR、GZIP 的 catch 均为 `Result(false)`，本身无回退路径 |
+| junrar 预检 | 代码已加，实测 **NOT TESTED** | `rarPrecheck()` 用 `junrar.Archive.fileHeaders` 逐条校验，异常即拒绝；未构造恶意 RAR 样本 |
+
+## 四、Windows 分卷：改用 7z t 全量数据校验
+
+新增 `verify_archive_full()`（`7z t` 真正读一遍数据），`verify_volume_set()` 与普通压缩的产物校验均改用它；`7z l` 仅保留条目列举用途。
+
+| 场景 | t（新口径） | l（旧口径） | 结论 |
+| --- | --- | --- | --- |
+| 正常 21 片 | True「21 片连续，1 个文件数据校验通过」 | True | PASS |
+| 缺中间第 10 片 | False「分卷编号不连续：[1…9,11…21]」 | — | PASS |
+| 截断末尾片 | False「分卷缺失或数据不完整」 | False | PASS |
+| 中间片数据损坏（目录仍可读） | **False**「数据校验失败（退出码 2）」 | **True「2 个条目」** | PASS（正是复核指出的漏洞：l 通过而数据已坏） |
+| 损坏后复原 | True | — | PASS |
+| 校验失败 + del_after | 返回 False，源目录仍在，残留分卷已清理 | — | PASS |
+
+## 五、Android 备份规则
+
+| 子项 | 结论 | 证据 |
+| --- | --- | --- |
+| 云备份 | PASS | `data_extraction_rules.xml` 的 `<cloud-backup>` 排除 database / sharedpref / file / external |
+| Android 12+ D2D 设备迁移 | PASS | 同一文件的 `<device-transfer>` 四类域同样全部排除 |
+| Android 11 及以下 | PASS | `backup_rules.xml`（`fullBackupContent`）四类域全部排除 |
+| 双保险关系 | PASS | `allowBackup=false` 保持关闭；rules 作为显式意图声明，即使系统忽略 allowBackup 也仍然排除数据 |
+| 规则生效的运行期验证 | **NOT TESTED** | 未做 `bmgr backup now` / 迁移实测；结论基于清单与规则文件，未宣称各设备迁移路径都被实测阻断 |
+
+## 六、AES 加密 ZIP
+
+| 子项 | 结论 | 证据 |
+| --- | --- | --- |
+| 加密识别（bit0 + 0x9901） | PASS | `probeZip()` 已同时判断 `generalPurposeBit.usesEncryption()` 与 `0x9901` 扩展；真机「包检测」输出：`加密: AES（zip4j 可解）`、`建议：需要密码…` |
+| 从真实应用入口解压 | PASS | `am start-foreground-service … ExtractService --es root … --es pwds "1"` → 解出 `enc_only/enc/note.txt`，内容 `secret content`（走 app 内 zip4j 逐条解出路径） |
+| 解压时是否弹密码框 | **FAIL（既有设计缺口）** | 解压流程的密码来源只有「解密本」与 intent 扩展，界面无交互式密码输入。检测与解压本身正常，缺的是输入入口 |
+| 修复方案 | 待定 | A：在「开始解压」前置检测，加密则弹密码框，经已有 `pwds` extra 传入（约 30 行，需真机回归）；B：不改流程，仅在界面提示"先去解密本添加密码" |
+
+> 复核要求「选择 AES ZIP → 识别加密 → 弹密码框 → 输入 → 解压正确」。其中检测与解压已实测通过；弹框属新增交互，涉及主界面主流程，按"不修改无关业务功能"的约束未擅自改动，等待在 A / B 之间确认。
+
+## 七、RAR 真实安全状态
+
+- 发布 APK 内**无 `lib/` 目录**：`UnrarBridge`（unrar JNI）与 `libarchive` 在真机上均 `loadLibrary` 失败，`isAvailable` 为 false。
+- 因此 RAR 实际走 `extractRar4()` → `junrar`。本次已在其前面加 `rarPrecheck()`（fail-closed）。
+- **恶意 RAR 样本未构造成功**（需要 rar 命令行或手工改写 rar 块头文件名），故 junrar 路径的安全结论仍为 **NOT TESTED**。
+- 未验证前不建议对外宣称"RAR 解压已加固"。
+
+## 八、本轮 Git 记录
+
+```
+962fe8e fix(security): 预检改为失败关闭 + 禁用安全失败后的后端回退 + 分卷改用 7z t 全量校验 + 备份规则
+d6c8aff fix(security): 解压路径穿越防护 + 签名凭据外置 + 分卷校验 + 发布工程整改
+daac73f docs(security): 补齐 v5.2.0 安全整改验收报告（逐项 PASS/FAIL/BLOCKED）
+```
+
+未发布新 Release，未创建 tag，`main` 分支持续使用。
+
+## 九、仍未完成（不标 PASS）
+
+1. 签名口令轮换的实际执行与指纹/覆盖安装复验（等终端输入）。
+2. 恶意 RAR 样本与 junrar 实测。
+3. Android 备份规则的系统级实测（`bmgr` / 迁移）。
+4. AES ZIP 解压弹框（方案待选）。
+5. P2 剩余：Android CI、TAR 测试入 CI、LZ4 等 LICENSE/NOTICE、README Source-available 措辞、SHA256SUMS 自动生成。
+
+---
