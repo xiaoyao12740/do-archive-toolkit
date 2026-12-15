@@ -67,7 +67,27 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      # 不用 android-actions/setup-android：它默认安装已被 Google 下架的 legacy "tools" 包，
+      # 在 cmdline-tools 16 的 runner 上会直接失败（实测 "Failed to find package 'tools'"）。
+      # runner 镜像自带完整 SDK，这里只做「路径确认 + 缺件补齐」，装不到就红着，不伪造成功。
+      - name: 准备 Android SDK（使用 runner 自带 SDK，缺件才补）
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$SDK" ]; then echo "找不到 Android SDK: $SDK"; exit 1; fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDK 根目录: $SDK"
+          SDKM="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)"
+          echo "sdkmanager: ${SDKM:-<无>}"
+          if [ ! -d "$SDK/platforms/android-34" ] && [ -n "${SDKM:-}" ]; then
+            yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+            yes | "$SDKM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          echo "已安装平台："; ls "$SDK/platforms" || true
+          echo "已安装 build-tools："; ls "$SDK/build-tools" || true
+          test -d "$SDK/platforms/android-34"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
