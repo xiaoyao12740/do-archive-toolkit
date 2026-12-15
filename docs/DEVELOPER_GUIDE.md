@@ -57,6 +57,34 @@ gradle :app:testDebugUnitTest
 gradle :app:assembleDebug
 ```
 
+### 4.1 路径含中文时（Windows）必须用脚本跑单测
+
+仓库放在中文路径（例如 `D:\桌面\工作\...`）时，`gradle :app:testDebugUnitTest` 会报
+
+```
+java.lang.ClassNotFoundException: com.example.extractor.engine.ResourceLimitsTest
+```
+
+而 class 文件其实已经在 `app/build/tmp/kotlin-classes/debugUnitTest/` 下。这是
+Gradle 8.10.2 在 Windows 上 fork test worker 时对非 ASCII 工作路径的类路径处理缺陷，
+**不是编码配置问题**——daemon 与 worker 都加上 `-Dfile.encoding=UTF-8` 也依然复现
+（第七轮已实测排除）。
+
+可靠的解决方式是把源码复制到 ASCII 路径再跑，已在脚本里固化：
+
+```powershell
+pwsh -File tools/run_android_tests.ps1              # :app:testDebugUnitTest
+pwsh -File tools/run_android_tests.ps1 -Task assembleDebug
+pwsh -File tools/run_android_tests.ps1 -Keep        # 保留临时目录
+pwsh -File tools/run_android_tests.ps1 -Jdk D:\AndroidDev\jdk17\jdk-17.0.20.1+1 `
+                                       -Sdk D:\AndroidDev\android-sdk `
+                                       -Gradle D:\AndroidDev\gradle\gradle-8.10.2\bin\gradle.bat
+```
+
+脚本行为：仓库 → `%TEMP%\do_at_ascii`（排除 `build/.gradle/.idea`）→ 写 `local.properties`
+→ 跑任务 → 打印 `test-results` 汇总 → 清理。CI 本身在 ASCII 路径，不受影响。
+
+
 Release 包必须签名，缺配置会**直接报错**而不是产出无名包：
 
 ```properties
@@ -85,12 +113,12 @@ node test_wasm.js      # 引擎自检
 
 | 命令 | 覆盖 |
 | --- | --- |
-| `python tools/run_tests.py` | 统一入口（推荐） |
+| `python tools/run_tests.py` | 统一入口（推荐，4 套件） |
 | `python -m unittest discover -s windows/tests -t . -v` | TAR 安全 12 + 分卷 8 |
 | `python -m unittest discover -s tools/tests -t . -v` | SHA256SUMS 11 + RAR4 样本 6 |
-| `node web/test_core.js` | Web 核心 6 |
+| `node web/test_core.js` | Web 核心 6 + 上限 5 |
 | `node web-wasm/test_probe.js` | WASM 探针 5 |
-| `gradle :app:testDebugUnitTest` | Android 引擎安全 7 |
+| `pwsh -File tools/run_android_tests.ps1` | Android 引擎安全 7 + 资源上限 10 |
 | `python tools/sha256sums.py verify --strict` | 仓库完整性 |
 
 ## 7. 完整性校验
@@ -108,7 +136,7 @@ python tools/sha256sums.py generate          # 改完代码后重新生成清单
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
-| `gradle :app:testDebugUnitTest` 报 `ClassNotFoundException` | 仓库路径含中文，JVM 类路径解码问题；换 ASCII 路径或依赖 CI |
+| `gradle :app:testDebugUnitTest` 报 `ClassNotFoundException` | 仓库路径含中文，Gradle 8.10.2 对非 ASCII 工作路径的类路径处理缺陷（与编码配置无关）；用 `pwsh -File tools/run_android_tests.ps1`（见 4.1） |
 | 分卷测试被 SKIP | 找不到 `windows/tools/7-Zip/7z.exe`；确认 `tools/` 完整 |
 | Release 构建报"缺少 Release 签名配置" | 没写 `keystore.properties` 也没设 `DO_*` 环境变量 |
 | 网页版提示"这个包加密了" | 网页版不处理密码，请用客户端 |

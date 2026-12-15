@@ -38,7 +38,7 @@ import argparse
 from pathlib import Path
 from collections import deque
 
-APP_VERSION = "5.2.0"
+APP_VERSION = "5.2.1"
 
 # Windows 控制台默认代码页是 GBK，输出 emoji 会抛 UnicodeEncodeError 把程序打断。
 # 统一按 UTF-8 输出，遇到目标编码不支持的字符降级成替代符，绝不因为打印而失败。
