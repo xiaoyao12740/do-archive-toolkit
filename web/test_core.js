@@ -96,7 +96,7 @@ function makeTar(entries) {
     h.write(e.type || "0", 156, 1);
     h.write("ustar\0" + "00", 257, 8);
     blocks.push(h);
-    if (e.size > 0) {
+    if (e.size > 0 && !e.noData) {
       const data = Buffer.alloc(Math.ceil(e.size / 512) * 512, 0);
       data.fill(65, 0, e.size);
       blocks.push(data);
@@ -130,7 +130,7 @@ check("tar 条目数超限被拒绝", function () {
 
 check("tar 声明单个文件 8 GiB 时在分配前就拒绝", function () {
   // 只写头声明 8 GiB，不写数据：老实现会 slice 出巨大缓冲，新实现必须先拒绝
-  const tar = makeTar([{ name: "bomb.bin", size: 8 * 1024 * 1024 * 1024 }]).subarray(0, 512);
+  const tar = makeTar([{ name: "bomb.bin", size: 8 * 1024 * 1024 * 1024, noData: true }]).subarray(0, 512);
   let err = "";
   try { Core.parse("bomb.tar", Buffer.concat([tar, Buffer.alloc(1024, 0)])); } catch (e) { err = e.message; }
   if (err.indexOf("已超出资源限制") < 0) throw new Error("未报资源限制：" + err);
