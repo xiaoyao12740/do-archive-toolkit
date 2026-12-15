@@ -198,6 +198,8 @@ class ExtractService : Service() {
                            total: Int, delSource: Boolean): PkgLog {
         val current = a.name
         val dest = uniqueDestDir(a)
+        // 记录 dest 是否是本次新建的：失败清理时不能删用户自己的空目录
+        val destPreexisted = dest.exists()
         dest.mkdirs()
 
         // rar 先试密码（避免无密码加密包在 unrar 里卡住），最后才无密码；
@@ -267,9 +269,18 @@ class ExtractService : Service() {
             }
         } else {
             fail.incrementAndGet()
-            // 失败（含 A3 极端包预检拒绝）不留空目录，避免用户以为"解出了东西"
+            // 失败（含 A3 极端包预检拒绝）不留半截产物：dest 里只可能是本次写出的东西
+            // （uniqueDestDir 保证要么是新建目录，要么原本是空目录），因此整目录清空是安全的。
             try {
-                if (dest.exists() && dest.listFiles()?.isEmpty() != false) dest.deleteRecursively()
+                if (dest.exists()) {
+                    if (destPreexisted) {
+                        // 原本就存在的空目录：只清内容；清空后再删掉，避免留下空壳
+                        dest.listFiles()?.forEach { it.deleteRecursively() }
+                        if (dest.listFiles()?.isEmpty() != false) dest.delete()
+                    } else {
+                        dest.deleteRecursively()
+                    }
+                }
             } catch (_: Exception) {}
         }
         val d = done.incrementAndGet()

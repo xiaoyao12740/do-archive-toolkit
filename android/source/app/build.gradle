@@ -83,6 +83,13 @@ android {
             useLegacyPackaging false
         }
     }
+
+    testOptions {
+        unitTests {
+            // 纯 Java 解压路径的单测不依赖真机；遇到 android.* 打桩时返回默认值而不是抛异常
+            returnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
@@ -90,13 +97,14 @@ dependencies {
     implementation 'com.google.android.material:material:1.12.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
-    // 压缩库
-    implementation 'org.apache.commons:commons-compress:1.27.1'
+    // 压缩库：commons-compress 统一为一个版本（此前 1.27.1 与 1.28.0 同时声明，实际以高版本为准）
+    implementation 'org.apache.commons:commons-compress:1.28.0'
     implementation 'com.github.junrar:junrar:7.5.5'
     implementation 'org.lz4:lz4-java:1.8.0'
     implementation 'org.tukaani:xz:1.9'
     // 加密 zip（zipcrypto + AES）完整解压
     implementation 'net.lingala.zip4j:zip4j:2.11.5'
-    // 加密 7z：commons-compress SevenZFile 支持 AES-256 加密 7z（纯 Java，跨 ABI）
-    implementation 'org.apache.commons:commons-compress:1.28.0'
+
+    // 本机/CI 可跑的 JVM 单测（路径安全、分卷连续性等纯 Java 逻辑）
+    testImplementation 'junit:junit:4.13.2'
 }

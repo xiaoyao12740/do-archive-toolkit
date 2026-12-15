@@ -118,6 +118,8 @@ object ArchiveEngine {
 
     private fun extractZip(file: File, dest: File, password: String?, onProgress: ((Int) -> Unit)? = null): Result {
         // zip 分卷：先按序拼接 .001~.NNN 成完整 zip（WinZip spanning，libarchive 不认多卷 zip）
+        // 缺片时不拼接（拼出来必然是残包），直接明确报缺哪一片
+        zipVolumeGap(file)?.let { return Result(false, it) }
         val merged = mergeZipVolumes(file)
         val work = merged ?: file
         // 加密 zip：用 zip4j（支持 zipcrypto + AES，完整解出所有文件）；zip4j 无字节回调，包内进度由调用方按"解压中"处理
@@ -210,6 +212,25 @@ object ArchiveEngine {
         } catch (_: Exception) { Charsets.UTF_8.name() }
     }
 
+    /**
+     * 分卷编号连续性检查：xxx.001 起必须 1..N 连续。
+     * 缺卷时拼出来的"包"必然是残包，先明确报缺哪一片，不要让底层报含糊的 CRC 错。
+     */
+    private fun zipVolumeGap(file: File): String? {
+        val m = Regex("""^(.*)\.(\d{3})$""").find(file.name) ?: return null
+        val base = m.groupValues[1]
+        val dir = file.parentFile ?: return null
+        val nums = (dir.listFiles { f ->
+            f.isFile && Regex("""^${Regex.escape(base)}\.\d{3}$""").matches(f.name)
+        } ?: return null).map { it.name.substringAfterLast('.').toInt() }.sorted()
+        if (nums.isEmpty()) return null
+        if (nums != (1..nums.size).toList()) {
+            val missing = (1..nums.max()).filter { it !in nums }
+            return "分卷编号不连续（缺第 ${missing.joinToString("、")} 片），无法拼接成完整压缩包"
+        }
+        return null
+    }
+
     /** 若文件是 .NNN 结尾的 zip 分卷（xxx.zip.001 / xxx.001），按序拼接成完整 zip 临时文件 */
     private fun mergeZipVolumes(file: File): File? {
         val m = Regex("""^(.*)\.(\d{3})$""").find(file.name) ?: return null
@@ -219,9 +240,23 @@ object ArchiveEngine {
             f.isFile && Regex("""^${Regex.escape(base)}\.\d{3}$""").matches(f.name)
         } ?: return null).sortedBy { it.name.substringAfterLast('.').toInt() }
         if (vols.isEmpty()) return null
-        // 完整拼接 .001~N（连续分卷的字节按序拼即完整 zip）
+        // 流式拼接：大分卷不整卷读进内存（旧实现 readBytes + appendBytes 会连续复制，
+        // 几 GB 分卷直接 OOM，且拷贝量随片数平方增长）
         val merged = File(dir, "$base.merged.zip")
-        vols.forEach { f -> merged.appendBytes(f.readBytes()) }
+        try {
+            java.io.FileOutputStream(merged).use { out ->
+                val buf = ByteArray(1024 * 1024)
+                for (v in vols) {
+                    java.io.FileInputStream(v).use { input ->
+                        var n: Int
+                        while (input.read(buf).also { n = it } > 0) out.write(buf, 0, n)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            merged.delete()
+            throw e
+        }
         return merged
     }
 
@@ -543,6 +578,11 @@ object ArchiveEngine {
         return try {
             com.github.junrar.Archive(file).use { ar ->
                 val headers = ar.fileHeaders ?: return Result(false, "rar 结构预检失败：读不到文件表，已中止解压")
+                // 读得到结构但一条文件都没有：结构异常（只剩 marker 的残包）或空包，
+                // 不能算"解压成功"，否则用户会以为包是好的
+                if (headers.isEmpty()) {
+                    return Result(false, "包内没有任何文件条目（结构异常或空包），已中止解压且未写入任何文件")
+                }
                 for (h in headers) {
                     val name = h.fileName ?: continue
                     if (safeResolveStrict(dest, name) == null) {
