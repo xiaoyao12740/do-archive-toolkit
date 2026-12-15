@@ -1,10 +1,11 @@
-/*
- * 把 7zz（7-Zip 24.09 的 WASM 构建）从 node_modules 同步到 vendor/，并做基础自检。
- * 用法：
- *   npm i 7z-wasm@1.2.0
- *   python build.py
- *   python build.py --check      # 只校验，不拷贝
- */
+"""
+把 7zz（7-Zip 24.09 的 WASM 构建）从 node_modules 同步到 vendor/，并做基础自检。
+
+用法：
+  npm i 7z-wasm@1.2.0
+  python build.py
+  python build.py --check      # 只校验，不拷贝
+"""
 import argparse
 import hashlib
 import pathlib
