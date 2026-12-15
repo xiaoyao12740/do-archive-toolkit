@@ -441,3 +441,150 @@ keyPassword=<已按 Properties 规则转义>
 `D:\_do_test\rmx\` 下：`a1.png`（主界面）、`c1.png`（密码弹窗）、`a5~b3`（选择器与内置浏览路径）、`c4.png`（取消后状态）、`c5.png`（未加密包解压结果）。
 
 ---
+
+---
+
+# 第五轮：边界补充整改（2026-12-15）
+
+本轮为小范围补充，直接针对第四轮之后复核指出的三个边界问题。不新增功能、不改界面设计、不改密码库机制、不影响其它压缩格式。
+提交：`28a5dc0`（脚本）、`caeebf3`（AES 校验）。真实口令轮换仍未执行，指纹复验与覆盖安装复验仍为 BLOCKED。
+
+## 一、签名轮换脚本：Git 隔离检查前移 + 配置原子写入
+
+### 1. 顺序问题已修正
+
+原脚本第 9 步才检查 `keystore.properties` 是否被 Git 跟踪、`.gitignore` 是否命中，而第 8 步已经把新口令写入该文件。现在改为：
+
+| 步骤 | 内容 | 失败后果 |
+| --- | --- | --- |
+| 0 | 依赖齐全检查（keytool / apksigner / java / PropsTool / 密钥库 / APK / 配置目录） | 中止，密钥库未动 |
+| **0.5** | **Git 隔离检查：`git ls-files --error-unmatch` 与 `git check-ignore -q`** | **中止，密钥库未动** |
+| 1 | 备份 + 备份与原库 SHA-256 比对 | 中止，密钥库未动 |
+| 2 | 读取轮换前 APK 证书 SHA-256（读不到即中止，不留空基准） | 中止，密钥库未动 |
+| 3–5 | 当前口令、alias 为 PrivateKeyEntry、新口令两次一致 | 中止，密钥库未动 |
+| 6 | `keytool -storepasswd`（PKCS12 只此一条命令，不执行 -keypasswd） | 报告"不确定是否已改写"+ 恢复命令 |
+| 7 | 新口令读库、alias 仍为 PrivateKeyEntry | 报告部分完成 + 恢复命令 |
+| 8 | **写临时文件 → 回读比对 → 替换正式文件 → 再回读** | 正式配置保持原样或明确报错 |
+| 9 | **Git 隔离复查** | 报"部分完成"，**不打印成功** |
+
+Git 检查函数对 `git` 不可用也按失败关闭处理（计入问题清单），不会因为命令异常而放行。
+
+脚本不会自动执行 `git rm --cached`、不删历史文件、不改写历史；检测到被跟踪时只打印三条处理建议（取消跟踪 / 按泄露处置 / 补 `.gitignore`）。
+
+### 2. 配置改为临时文件 + 回读后替换
+
+写入流程：`keystore.properties.tmp<PID>` → `PropsTool write` → `PropsTool verify`（逐项比对，只输出字段名与长度）→ 校验通过才 `Move-Item -Force` 覆盖正式文件 → 正式文件再 `verify` 一次。任一步失败都删除临时文件，正式配置保持原状，不会留下半截文件。
+
+### 3. 静态与函数级验证结果
+
+| 项目 | 结果 | 证据 |
+| --- | --- | --- |
+| PowerShell 语法解析 | PASS | `Parser::ParseFile` 错误数 0（214 → 254 行） |
+| UTF-8 BOM | PASS | 文件头 `EF BB BF`，中文提示不乱码 |
+| Git 检查：未跟踪 + 已忽略 | PASS | 返回问题数 0 |
+| Git 检查：已跟踪文件（`app/build.gradle`） | PASS | 返回 2 条问题（"已被跟踪" + "忽略未命中"），符合预期 |
+| 临时文件 + 回读比对（PropsTool 自测，含 `\ : = 空格 # !` 与中文） | PASS | 四项长度与预期完全一致 |
+| 真实口令轮换 | **BLOCKED** | 需你在本机终端交互输入，本轮未执行 |
+
+**口径更正**：`keystore.properties` 是本地**明文**文件，仅靠 `.gitignore` 隔离，**没有加密**。上一版脚本"不写入任何文件"的说法已删除，脚本首屏与结尾都明确写了这一点。
+
+## 二、AES ZIP 密码校验：三处边界修正
+
+### 1. 校验对象从"第一个文件"改为"第一个加密文件"
+
+原实现取 `fileHeaders.firstOrNull { !it.isDirectory }`。ZIP 常把未加密的说明文件放在最前，拿它验证等于用空密码通过，错误密码会被判成正确。
+
+现在取 `firstOrNull { !it.isDirectory && it.isEncrypted }`；一个加密条目都没有时返回 `NOT_ENCRYPTED`，不再回答"密码正确"。
+
+### 2. 必须读到流末尾才算验证成功
+
+去掉了 64 MiB 提前退出的逻辑。AES 条目只有读到 EOF 才做 MAC 校验，提前退出等于没验证。现在流式读完（64 KiB 缓冲，不整包进内存），只有正常读到 `-1` 才返回 `VERIFIED`。
+
+返回值从 `Boolean` 改为五态：
+
+| 结论 | 含义 | 界面行为 |
+| --- | --- | --- |
+| `VERIFIED` | 完整读完加密条目，MAC 通过 | 开始解压 |
+| `WRONG` | 抛 `Wrong Password` / `MAC check failed` | 重弹密码框，提示"密码不正确" |
+| `INCOMPLETE` | 读取中途异常（数据损坏等），未读到末尾 | **停止**，提示"未能完整读取加密数据，无法确认密码" |
+| `NOT_ENCRYPTED` | 包内无加密条目 | 直接按原流程解压 |
+| `ERROR` | 元数据读取失败或包结构异常 | **停止**，提示"校验失败：压缩包结构异常或已损坏" |
+
+`INCOMPLETE` 与 `ERROR` 都不重弹输入框，避免用户在坏包上无限重试。
+
+### 3. 加密判定改为三态，失败关闭
+
+`zipEncryption()` 返回 `NONE / ENCRYPTED / UNKNOWN`：
+
+- 判定条件三重：通用标志 bit 0（`usesEncryption`）、压缩方法 99、extra field 的 0x9901 AES 头。任一成立即视为加密，不再单靠一个标志。
+- 遍历全部条目而非只看首个，混合包也能识别。
+- 读不出 central directory（截断、损坏）时返回 `UNKNOWN`。界面提示"无法读取该压缩包的结构，不能判断是否需要密码……（本次未开始解压，未写入任何文件）"，**不再静默当作未加密包放行**。
+
+密码依旧不落盘、不打日志、不写解密本。
+
+### 4. 新旧逻辑对照实验（JDK，zip4j 2.11.5）
+
+| 样本 | 密码 | 旧逻辑 | 新逻辑 | 说明 |
+| --- | --- | --- | --- | --- |
+| mixed.zip（首条普通 + 次条 AES-256） | 正确 | true | VERIFIED | 均通过 |
+| mixed.zip | 错误 | **true（误判）** | **WRONG** | 旧逻辑读未加密的首条即返回成功 |
+| big_aes.zip（单条 70 MiB） | 正确 | true | VERIFIED | 1611 ms 读完 70 MiB |
+| big_aes.zip | 错误 | false | WRONG | AES 口令校验位在流首即失败 |
+| enc.zip | 正确 / 错误 | true / false | VERIFIED / WRONG | 无回归 |
+| normal.zip | — | true | NOT_ENCRYPTED | 未加密包不进入密码流程 |
+| **big_aes_tampered.zip（68 MiB 处改坏 1 字节，密码正确）** | 正确 | **true（截断放行）** | **INCOMPLETE** | 直接证明"读满 64 MiB 就报成功"会放过损坏数据 |
+
+`big_aes_tampered.zip` 是关键证据：旧逻辑读到 64 MiB 就停，返回成功；新逻辑读到 68 MiB 撞上损坏，拒绝放行。
+
+## 三、Android 16 真机验证（realme RMX5200 / SDK 36）
+
+APK：Release 16,008,624 字节，`install -r` 覆盖安装成功，`versionName 5.2.0`。
+
+| # | 用例 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 1 | 混合 ZIP（首条普通、次条 AES）正确密码 | PASS | 弹出"🔒 此压缩包已加密"；输入后"✔ 成功: mixed.zip（已解出 2 个文件，与包头一致）"；`a_plain.txt` 11 B、`b_aes.txt` 12 B |
+| 2 | 同一混合 ZIP 输入错误密码 | PASS | 弹窗重开（未启动解压）；`logcat` 无 `startExtract`；产物时间戳未变、未被覆盖 |
+| 3 | 70 MiB AES 条目正确密码 | PASS | 校验通过后解压出 `big.bin` 73,400,320 B；真机 MD5 `4c875989c8ce3cc269294bde842de221` 与本机独立解出一致 |
+| 4 | 70 MiB 包 68 MiB 处损坏、密码正确 | PASS | 提示"未能完整读取加密数据，无法确认密码是否正确……（本次未开始解压，未写入任何文件）"；无 `startExtract`；未创建产物目录 |
+| 5 | 截断 EOCD 的损坏 ZIP | PASS | 不弹密码框，提示"无法读取该压缩包的结构，不能判断是否需要密码……"；未启动解压服务 |
+| 6 | 普通未加密 ZIP | PASS | 不弹框，直接"✔ 成功: normal.zip（已解出 16 个文件）"；`two/file1.txt`=`two-1`、`three/file2.txt`=`three-2` |
+| 7 | 原 AES ZIP 回归（第四轮用例） | PASS | 弹框 → 密码 → "✔ 成功: enc.zip"；`enc/note.txt` = `secret content` |
+
+构建：`assembleDebug` 与 `assembleRelease` 均 BUILD SUCCESSFUL，仅既有弃用告警（`Notification.Builder(Context)`、`updateConfiguration`、`SystemUiVisibility`）。
+
+补充说明两处测试过程中的操作事实，避免误读截图：
+
+- 测试中误触把「内存占用/并发档位」从"自动"改成"高"，已在本轮结束前改回"自动"，状态为"档位：自动 ｜ 成功即删原包：关"。
+- 主界面进度行会保留上一次的结果，因此截图里可能同时出现"完成：成功 1 / 失败 0"（上一轮）与本轮的新提示文本；判定以日志区新文本与 `logcat` 为准。
+
+## 四、本轮 PASS / FAIL / BLOCKED / NOT TESTED
+
+| 事项 | 状态 |
+| --- | --- |
+| 轮换脚本 Git 检查前移（改库之前） | PASS（静态 + 函数级验证） |
+| 轮换脚本配置临时文件 + 回读后替换 | PASS（静态检查；真实写入待你运行） |
+| 脚本 PowerShell 语法 | PASS（0 错误） |
+| 真实签名口令轮换 | BLOCKED（等你本机终端执行） |
+| 轮换后证书 SHA-256 一致性复验 | BLOCKED（依赖上一项） |
+| 旧版 APK 覆盖升级复验 | BLOCKED（依赖上一项） |
+| 密码校验改取首个加密条目 | PASS（JDK 对照 + 真机用例 1/2） |
+| 读到 EOF 才判成功 | PASS（JDK 对照 + 真机用例 3/4） |
+| ZIP 加密三态 + 失败关闭 | PASS（真机用例 5） |
+| 普通 ZIP 不弹框、原流程不变 | PASS（真机用例 6） |
+| 原 AES ZIP 五用例保持 | PASS（真机用例 7 + 1/2 覆盖弹框与重输） |
+| junrar RAR4 恶意样本真机验证 | NOT TESTED |
+| Android 备份规则系统级验证（`bmgr`） | NOT TESTED |
+| Android 12+ D2D 设备迁移行为 | NOT TESTED |
+| Android GitHub Actions CI | NOT TESTED（按你的要求延后） |
+| Windows TAR 安全测试接入 CI | NOT TESTED（延后） |
+| 第三方 LICENSE / NOTICE 全文 | NOT TESTED（延后） |
+| README 的 Source-available / Non-commercial 措辞 | NOT TESTED（延后） |
+| SHA256SUMS 自动生成流程 | NOT TESTED（延后） |
+| Windows 分卷五场景固化为自动化用例 | NOT TESTED（当前为手工实测） |
+
+## 五、边界声明
+
+- 本轮未执行真实口令轮换，未索取、未记录任何口令；`keystore.properties` 仍指向原口令。
+- 未创建 Release / Tag，未上传 APK，未修改 Git 历史，未强制推送。
+- 未改动与这三个边界问题无关的业务功能：其他压缩格式、目录批量、嵌套解压、解密本机制均未触碰。
+- 真机样本与本机复现程序位于 `D:\_do_test\sec5\`（`MakeSamples.java`、`CompareVerify.java`、`ExtractOne.java`），可重跑复现。
