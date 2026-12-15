@@ -85,6 +85,16 @@ each governed by its own license terms.
       MIT 许可文本见 https://github.com/101arrowz/fflate/blob/master/LICENSE
 
 =====================================================================
+许可证全文位置 / Full license texts
+=====================================================================
+随仓库保存的第三方许可证全文（原文下载，未经改写）：
+- LZ4 BSD 2-Clause：third_party/licenses/LZ4-BSD-2-Clause.txt
+- fflate MIT：third_party/licenses/fflate-MIT.txt
+- LGPL-2.1（7-Zip 及其他 LGPL 组件适用）：third_party/licenses/LGPL-2.1.txt
+7-Zip 自带 License.txt 仍随可执行文件分发（windows/tools/7-Zip/License.txt），
+内容与该 LGPL-2.1 文本一致，保留原文件便于逐字节核对。
+
+=====================================================================
 声明
 =====================================================================
 本项目自身代码以非商用条款发布，详见 LICENSE。
