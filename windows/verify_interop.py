@@ -30,6 +30,14 @@ HERE = Path(__file__).resolve().parent
 CLI = HERE / "do_extract.py"
 BUNDLED_7Z = HERE / "tools" / "7-Zip" / "7z.exe"
 
+# CI（windows-latest）与部分英文环境的控制台是 cp1252，打印中文会 UnicodeEncodeError。
+# 统一 UTF-8 输出，不可编码字符降级，绝不让打印把验证脚本打断。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def find_7z():
     if BUNDLED_7Z.is_file():
