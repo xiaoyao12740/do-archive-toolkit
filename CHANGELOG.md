@@ -99,6 +99,15 @@
   解压前先用包头信息判断，直接快速失败并提示改用电脑端，而不是等到 OOM 闪退。
   实测样本：25 000 个 1 字节条目、包体 63 KB，6 秒内给出结论，原包不被改动。
 
+**3. 网页版（新形态，D4）**
+- `https://xiaoyao12740.github.io/do-archive-toolkit/web/`：拖进浏览器就能看内容、拿文件，
+  **不上传、不联网、不用装**，48 KB 单文件、零外部依赖（fflate 内联）。
+- 只做纯 JS 能覆盖的 zip / tar / tar.gz / gz；7z、rar 会明确说"这是 7z，请用客户端"，
+  而不是丢一句"打不开"——判断依旧只认文件头，不看后缀。
+- 核心逻辑抽到 `web/core.js`，浏览器与 Node 共用同一份，`node web/test_core.js` 6 项全绿。
+- 为什么不上 WASM 解 7z：需要 `SharedArrayBuffer` 与 COOP/COEP 响应头，
+  GitHub Pages 不能自定义头；换 Cloudflare Pages / Netlify 即可，代码不用大改。
+
 **3. 新"活"（用户能直接感知的功能）**
 - `inspect` 包体检：真实格式 / 后缀是否被改过 / 加密方式 / 分卷缺哪片 / 膨胀包（包体比原始内容还大）/ 处理建议。
 - `tree` 嵌套树：逐层打印格式，标出"断在第几层"。
